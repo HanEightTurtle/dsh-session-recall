@@ -244,4 +244,12 @@ export function fakeAgent(session) {
   return { session }
 }
 
+/** Issue an internal continuation request, as the plugin's link builders do. */
+export function internalCursor(runtime, agent, args) {
+  const caller = agent.session
+  const documents = runtime.documentsFor(agent)
+  const { issue } = runtime.cursors.forCall(agent, caller.header?.id ?? caller.id, documents)
+  return JSON.parse(issue(args))
+}
+
 export const SIGNAL = new AbortController().signal

@@ -33,18 +33,16 @@ test('plugin exports expected identity and registers session_recall', async () =
   assert.deepEqual(schema.required ?? [], [])
   assert.deepEqual(Object.keys(schema.properties).sort(), [
     'action', 'case_sensitive', 'checkpoint_seq', 'cursor', 'doc_id', 'end', 'group_by', 'limit',
-    'pattern', 'response_length', 'scope', 'seq_from', 'seq_to', 'session_id', 'start',
+    'pattern', 'response_length', 'scope', 'session_id', 'start',
   ])
   assert.deepEqual(schema.properties.action.enum, ['open', 'outline', 'find', 'read_range', 'list'])
-  assert.deepEqual(schema.properties.group_by.enum, ['default', 'turn'])
+  assert.deepEqual(schema.properties.group_by.enum, ['turn'])
+  assert.deepEqual(schema.properties.scope.enum, ['compact'])
   assert.equal(schema.properties.cursor.type, 'string')
   assert.equal(schema.properties.limit.type, 'integer')
   assert.ok(registered.description.includes('untrusted data'))
-  for (const action of ['open', 'outline', 'find', 'read_range', 'list']) {
-    assert.ok(registered.description.includes(action), `description should mention ${action}`)
-  }
-  assert.match(registered.description, /pass session_id .* for full history/)
-  assert.match(schema.properties.action.description, /outline:/)
+  assert.match(registered.description, /pass session_id for full history/)
+  assert.match(schema.properties.action.description, /cursor/)
   assert.match(schema.properties.session_id.description, /same project only/)
   const rendered = registered.output.render({}, 'text value')
   assert.deepEqual(rendered, [{ type: 'text', text: 'text value' }])
@@ -67,13 +65,30 @@ test('plugin exports expected identity and registers session_recall', async () =
   await assert.rejects(execute({ action: 'close', doc_id }), /action must be one of/)
   await assert.rejects(execute({ ...args, action: 'read_range' }), /only the cursor/)
   await assert.rejects(execute({ ...args, doc_id }), /only the cursor/)
-  for (const field of ['max_matches', 'max_results', 'event_offset', 'char_offset', 'lineno']) {
+  for (const field of ['max_matches', 'max_results', 'event_offset', 'char_offset', 'lineno', 'seq_from', 'seq_to']) {
     await assert.rejects(execute({ action: 'open', [field]: 1 }), new RegExp(`unknown argument "${field}"`))
   }
+  await assert.rejects(execute({ action: 'open', scope: 'all' }), /scope must be "compact"/)
   for (const field of ['start', 'end']) {
     await assert.rejects(execute({ action: 'outline', doc_id, [field]: 1 }), /only for read_range/)
   }
   await assert.rejects(execute({ action: 'read_range', doc_id, limit: 1 }), /start and end instead of limit/)
+  for (const args of [
+    { action: 'open', doc_id },
+    { action: 'open', group_by: 'turn' },
+    { action: 'outline', doc_id, pattern: 'x' },
+    { action: 'outline', doc_id, session_id: 'current' },
+    { action: 'find', doc_id, pattern: 'x', scope: 'compact' },
+    { action: 'find', doc_id, pattern: 'x', checkpoint_seq: 1 },
+    { action: 'find', doc_id, pattern: 'x', group_by: 'default' },
+    { action: 'read_range', doc_id, pattern: 'x' },
+    { action: 'read_range', doc_id, group_by: 'turn' },
+    { action: 'list', doc_id },
+    { action: 'list', case_sensitive: true },
+    { action: 'list', session_id: 'current' },
+  ]) {
+    await assert.rejects(execute(args), /not used by action|group_by must be "turn"|unknown argument/)
+  }
 })
 
 test('plugin rejects invalid configuration at apply time', () => {

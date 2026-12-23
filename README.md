@@ -20,13 +20,13 @@ To include messages that have not been compacted, pass `"session_id":"current"` 
 
 Without a keyword, use `open` to see this session's checkpoints. To locate a different session, use `list` (metadata only), then pass its `session_id` to `open`. Use `find` or `outline` when you need to search or browse an open window again. Documents are reclaimed automatically.
 
-Omit unused fields. When following a cursor, send the returned `{"cursor":"…"}` alone, without `action` or other fields. To start a new `read_range`, `find`, or `outline`, pass `doc_id`, not the source session or checkpoint arguments.
+Omit unused fields. When following a cursor, send the returned `{"cursor":"…"}` alone, without `action` or other fields. To start a new `read_range`, `find`, or `outline`, pass `doc_id`, not the source session or checkpoint arguments. Each action accepts only its own arguments; unknown or unused fields are rejected, and source sequence bounds are internal to returned cursors.
 
 ## Session and checkpoint sources
 
 - **Omit `session_id`** to default to `compact`: native `compaction/summary` events, the messages replaced by those checkpoints, and original tool results hidden by native pruning. An unfiltered `open` and its `outline` show short checkpoint entries newest first (when there are no checkpoints, they show the available pruned events).
-- **Pass `session_id`** (`"current"` or an authorized id) to default to `all`: historical message events and native summaries, with surface status. Use `scope: "compact"` to browse another session's checkpoints. `scope: "all"` requires an explicit `session_id`.
-- **Pass `checkpoint_seq`** to open just one checkpoint in `compact` scope. It accepts the native summary seq (also the seq returned by DSH `/compact`) or the replacement message seq. The window includes the summary, the actual replaced events, and their linked prune originals. If an input was an older checkpoint, it links to that summary rather than expanding it recursively. `seq_from` and `seq_to` optionally narrow the selection; `surface_span` gives surface endpoints, not a numeric seq filter.
+- **Pass `session_id`** (`"current"` or an authorized id) to default to `all`: historical message events and native summaries, with surface status. Use `scope: "compact"` to browse another session's checkpoints.
+- **Pass `checkpoint_seq`** to open just one checkpoint in `compact` scope. It accepts the native summary seq (also the seq returned by DSH `/compact`) or the replacement message seq. The window includes the summary, the actual replaced events, and their linked prune originals. If an input was an older checkpoint, it links to that summary rather than expanding it recursively. `surface_span` gives surface endpoints, not a numeric seq filter.
 
 ## Tool contract
 
@@ -34,27 +34,27 @@ One tool: `session_recall`. Call it with an `action` or with only a returned `cu
 
 | Action | Required | Optional | Result |
 | --- | --- | --- | --- |
-| `open` | — | `session_id`, `scope`, `checkpoint_seq`, `seq_from`, `seq_to`, `pattern`, `case_sensitive`, `limit`, `response_length` | Returns `doc_id`, source, and a checkpoint index, preview, or hits. With `pattern`, seeks the first hit across the selected history before opening a focused window. |
+| `open` | — | `session_id`, `scope`, `checkpoint_seq`, `pattern`, `case_sensitive`, `limit`, `response_length` | Returns `doc_id`, source, and a checkpoint index, preview, or hits. With `pattern`, seeks the first hit across the selected history before opening a focused window. |
 | `outline` | `doc_id` | `group_by`, `limit`, `response_length` | Paged checkpoint index, event outline, or visible turn outline (`group_by: "turn"`). |
 | `find` | `doc_id`, `pattern` | `group_by`, `case_sensitive`, `limit`, `response_length` | Literal search in the open window. Pages contain matching lines, or groups with `group_by: "turn"`. |
 | `read_range` | `doc_id` | `start`, `end`, `response_length` | Numbered line range with continuation cursors; long without `end` omits line numbers. |
 | `list` | — | `pattern`, `limit`, `response_length` | Lists authorized sessions (metadata only), newest first. |
 
-Patterns are literal, single-line, and at most 512 UTF-16 code units. Spaces are significant; `open` and `list` treat an empty string as no pattern. Case-insensitive matching uses Unicode simple case folding. It is the default for `open` and `find` and always applies to `list`. Hit lines are relative to the returned document. For manual `read_range`, `start` and `end` are 1-based and inclusive; a `start` or `end` of `0` is treated as omitted. `limit` is an optional positive page size for hits, outlines, checkpoints, and sessions, subject to the configured caps.
+Patterns are literal, single-line, and at most 512 UTF-16 code units. Spaces are significant; `open` and `list` treat an empty string as no pattern. Case-insensitive matching uses Unicode simple case folding. It is the default for `open` and `find`; `list` matching always ignores case. Hit lines are relative to the returned document. For manual `read_range`, `start` and `end` are 1-based and inclusive; a `start` or `end` of `0` is treated as omitted. `limit` is an optional positive page size for hits, outlines, checkpoints, and sessions, subject to the configured caps. Each action accepts only the fields listed for it; unused or unknown fields are rejected.
 
-Windows are bounded by `maxDocumentLines` and `maxDocumentChars`. Cursors retain the request's scope, bounds, relevant filters, and detail level. `Read more` or hit-page cursors keep the same `doc_id`; `More history` opens a new window at the unread text. `Continue search` keeps the pattern and can find matches that cross a split line. Inside a window, the original lines do not change. A list cursor queries current session metadata again with the same filter.
+Windows are bounded by `maxDocumentLines` and `maxDocumentChars`. Cursors retain the request's scope, internal source bounds, relevant filters, and detail level. `Read more` or hit-page cursors keep the same `doc_id`; `More history` opens a new window at the unread text. `Continue search` keeps the pattern and can find matches that cross a split line. Inside a window, the original lines do not change. A list cursor queries current session metadata again with the same filter.
 
 For a truncated or search-focused window, both `find` modes can also return `Search selected history (new document)`, a cursor that searches the original source selection with the new pattern. This returns a new `doc_id`; it does not page the old window.
 
-Event outline previews and the preview for a selected checkpoint use only text in the open window. The unfiltered compact index can preview checkpoints outside that window; reopen by seq to read one.
+Event outline previews and the preview for a selected checkpoint use only text in the open window. The unfiltered compact index can preview checkpoints outside that window; reopen with `checkpoint_seq` to read one.
 
-`doc_id` is an in-memory, per-Agent snapshot handle, bounded by `maxDocuments` and `documentTtlMs`. Cursors are also local to the calling Agent and session; they expire and may be evicted. A cursor into an evicted document cannot be used. Repeat the original action for a fresh cursor, or reopen by session id and event seq for a fresh document.
+`doc_id` is an in-memory, per-Agent snapshot handle, bounded by `maxDocuments` and `documentTtlMs`. Cursors are also local to the calling Agent and session; they expire and may be evicted. A cursor into an evicted document cannot be used. Repeat the original action for a fresh cursor, or reopen by `session_id` (with `checkpoint_seq` for one checkpoint) for a fresh document.
 
-**Migrating older calls:** replace `max_matches`/`max_results` with `limit`. Follow a cursor instead of passing `event_offset`, `char_offset`, or `start` for pagination. To target the source use `seq_from`/`seq_to` instead of `lineno`; to read a visible line use `read_range`. Omit `close`.
+**Migrating older calls:** replace `max_matches`/`max_results` with `limit`. Follow a cursor instead of passing `event_offset`, `char_offset`, or source sequence bounds. To read a visible line use `read_range`. Omit `close`.
 
 ## Turn navigation
 
-`group_by: "turn"` is opt-in for `outline` and `find`. Omitting it or passing `"default"` keeps the existing checkpoint/event outline and line search. `open`, `open(pattern)`, and `read_range` keep their existing contract.
+`group_by: "turn"` is opt-in for `outline` and `find`. Omitting it keeps the existing checkpoint/event outline and line search. `open`, `open(pattern)`, and `read_range` keep their existing contract.
 
 - **Outline** lists native turns represented in the current window, keyed by `turn_seq` (the source `turn/start` event). It previews the first human prompt and, when a completed turn's closing assistant message contains visible uninterrupted text, that answer. Later steering does not change the prompt, and earlier progress is not used in place of an absent answer. `unfinished` means no matching `turn/end` is in the source snapshot, not necessarily that the turn is running. `partial` means some normally rendered content of the turn is absent or clipped in this window. Previews never borrow text from another window.
 - **Find** reports one group per matching turn, in first-hit order, with per-role counts and up to two excerpts, preferring dialogue and including a tool excerpt when available. Each matched event outside a turn (including a native checkpoint) still gets its own group. A pruned result and its native rewrite belong to the original turn even if the rewrite was logged later. Omit `group_by` for every matching line.

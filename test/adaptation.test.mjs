@@ -3,7 +3,7 @@ import test from 'node:test'
 import { resolveConfig } from '../lib/config.js'
 import { SessionRecallRuntime } from '../lib/runtime.js'
 import {
-  appendNativeCompaction, assistantEvent, createCtx, fakeAgent, FakeSession, sessionHeader,
+  appendNativeCompaction, assistantEvent, createCtx, fakeAgent, FakeSession, internalCursor, sessionHeader,
   SIGNAL, toolCallEvent, toolResultEvent, userEvent,
 } from './helpers.mjs'
 
@@ -54,7 +54,7 @@ test('short results keep navigation while details are opt-in', async () => {
   const detailed = await call({ action: 'open', response_length: 'medium' })
   assert.match(detailed, /^Session: .*created=/m)
   assert.match(detailed, /^Size: \d+ lines, \d+ chars/m)
-  assert.match(detailed, /Summary only: call open with .*"seq_to":<seq>/)
+  assert.doesNotMatch(detailed, /Summary only|seq_from|seq_to/)
   assert.doesNotMatch(await call({ action: 'list' }), /created=/)
   assert.match(await call({ action: 'list', response_length: 'medium' }), /created=/)
 })
@@ -75,7 +75,7 @@ test('an implicit compact miss offers a wider search retaining the pattern, case
     assert.doesNotMatch(widened, /wrong case|second line/)
     const next = await call(cursorArgs(widened, '1 more matching line'))
     assert.match(next, /^L\d+ seq=\d+: Active evidence second line$/m)
-    for (const bounds of [{ session_id: 'current', scope: 'compact' }, { scope: 'compact' }, { seq_from: 0 }, { seq_to: 0 }]) {
+    for (const bounds of [{ session_id: 'current', scope: 'compact' }, { scope: 'compact' }]) {
       assert.doesNotMatch(await call({ ...query, ...bounds }), /Search all history:/)
     }
     assert.match(await call({ ...query, session_id: 'current' }), /^L\d+ seq=\d+: Active evidence$/m)
@@ -110,9 +110,9 @@ test('checkpoint outline identifies cold session and uses native summary and exa
   assert.match(selected, /selected question|selected reply/)
   assert.match(selected, /See native summary seq=6/)
   assert.doesNotMatch(selected, /old original|retained tail/)
-  for (const scope of ['compact', 'all']) {
+  for (const scope of [{ scope: 'compact' }, {}]) {
     const summary = await call({
-      action: 'open', session_id: 'prior', scope, seq_from: first.summaryEvent.seq, seq_to: first.summaryEvent.seq,
+      action: 'open', session_id: 'prior', ...scope,
       pattern: 'first summary',
     })
     assert.match(summary, /L2 seq=6: first summary/)
@@ -127,13 +127,11 @@ test('selected checkpoint previews use only the summary text in the document win
   })
   const { call } = setup(events, { maxDocumentChars: 1_000 })
   const args = { action: 'open', checkpoint_seq: summaryEvent.seq }
-  for (const bounds of [{ seq_to: 0 }, {}]) {
-    const opened = await call({ ...args, ...bounds })
-    assert.match(opened, /Checkpoint: seq=2/)
-    assert.doesNotMatch(opened, /summary head|SUMMARY_TAIL/)
-    const body = await call({ action: 'read_range', doc_id: docId(opened), start: 2, end: 2 })
-    assert.match(body, /checkpoint input/)
-  }
+  const opened = await call(args)
+  assert.match(opened, /Checkpoint: seq=2/)
+  assert.doesNotMatch(opened, /summary head|SUMMARY_TAIL/)
+  const body = await call({ action: 'read_range', doc_id: docId(opened), start: 2, end: 2 })
+  assert.match(body, /checkpoint input/)
 
   const focused = await call({ ...args, pattern: 'SUMMARY_TAIL' })
   assert.match(focused, /^Checkpoint: seq=2 .*SUMMARY_TAIL/m)
@@ -143,15 +141,8 @@ test('selected checkpoint previews use only the summary text in the document win
   const index = await call({ action: 'open' })
   assert.match(index, /Checkpoints \(1, newest first\)/)
   assert.match(index, /^seq=2 .*summary head/m)
-  assert.match(index, /Summary only: call open with .*"session_id":"current".*"scope":"compact".*"seq_from":<seq>.*"seq_to":<seq>/)
-  const summaryOnly = await call({
-    action: 'open', session_id: 'current', scope: 'compact', seq_from: summaryEvent.seq, seq_to: summaryEvent.seq,
-  })
-  assert.match(summaryOnly, /\[seq=2 checkpoint /)
-  assert.doesNotMatch(summaryOnly, /checkpoint input/)
-  const read = await call({ action: 'read_range', doc_id: docId(summaryOnly), start: 2, end: 2 })
-  assert.match(read, /^2: summary head/m)
-  assert.doesNotMatch(read, /checkpoint input/)
+  assert.match(index, /Summary \+ inputs: call open with .*"checkpoint_seq":<seq>/)
+  assert.doesNotMatch(index, /Summary only|seq_from|seq_to/)
 })
 
 test('prune-only logs retain original evidence and a later checkpoint follows the prune link', async () => {
@@ -192,8 +183,11 @@ test('open searches past a full initial window and focuses on a match inside a h
 })
 
 test('open search honors the source sequence bound and returns local document coordinates', async () => {
-  const { call } = setup([userEvent(0, 'target once'), userEvent(1, 'target twice')])
-  const answer = await call({ action: 'open', session_id: 'current', pattern: 'target', seq_from: 1 })
+  const { runtime, agent, call } = setup([userEvent(0, 'target once'), userEvent(1, 'target twice')])
+  const source = internalCursor(runtime, agent, {
+    action: 'open', session_id: 'current', pattern: 'target', seq_from: 1,
+  })
+  const answer = await call(source)
   assert.match(answer, /L2 seq=1: target twice/)
   assert.doesNotMatch(answer, /target once/)
 })
@@ -202,8 +196,10 @@ test('a split event resumes at the exact UTF-16 body boundary and retains the up
   const prefix = 'first-window-only '
   const first = prefix + 'x'.repeat(1_000 - '[seq=0 user current]'.length - 2 - prefix.length)
   const suffix = `😀${'y'.repeat(150)} end of event`
-  const { call } = setup([userEvent(0, first + suffix), userEvent(1, 'outside requested range')], { maxDocumentChars: 1_000 })
-  const text = await call({ action: 'open', session_id: 'current', seq_to: 0 })
+  const { runtime, agent, call } = setup([userEvent(0, first + suffix), userEvent(1, 'outside requested range')],
+    { maxDocumentChars: 1_000 })
+  const source = internalCursor(runtime, agent, { action: 'open', session_id: 'current', seq_to: 0 })
+  const text = await call(source)
   assert.match(text, /event seq=0 continues/)
   const read = await call({ action: 'read_range', doc_id: docId(text), start: 2, end: 2 })
   assert.equal(/^2: (.*)$/m.exec(read)?.[1], first)
@@ -216,9 +212,11 @@ test('a split event resumes at the exact UTF-16 body boundary and retains the up
 })
 
 test('preview, read and selected-history continuations preserve the selected detail level and source range', async () => {
-  const { call } = setup([userEvent(0, `TARGET ${'x'.repeat(1_300)}\ninside range`), userEvent(1, 'outside range')],
+  const { runtime, agent, call } = setup([userEvent(0, `TARGET ${'x'.repeat(1_300)}\ninside range`), userEvent(1, 'outside range')],
     { maxDocumentChars: 1_000, openPreviewChars: 80 })
-  const source = { action: 'open', session_id: 'current', seq_to: 0, response_length: 'medium' }
+  const source = internalCursor(runtime, agent, {
+    action: 'open', session_id: 'current', seq_to: 0, response_length: 'medium',
+  })
   const preview = await call(source)
   const doc_id = docId(preview)
   const more = await call(cursorArgs(preview, 'Read more'))
@@ -246,11 +244,12 @@ test('search continuation retains range, case, limit and detail while revisiting
   const prefix = 'TARGET '
   const overlapStart = bodyRoom - 'TARGET'.length + 1
   const body = `${prefix}${'x'.repeat(overlapStart - 1 - prefix.length)}😀TARGET at the edge\nlowercase target\nTARGET next hit\nTARGET third hit`
-  const { call } = setup([userEvent(0, body), userEvent(1, 'TARGET in another event')], { maxDocumentChars: 1_000 })
-  const args = {
+  const { runtime, agent, call } = setup([userEvent(0, body), userEvent(1, 'TARGET in another event')],
+    { maxDocumentChars: 1_000 })
+  const args = internalCursor(runtime, agent, {
     action: 'open', session_id: 'current', pattern: 'TARGET', case_sensitive: true, seq_to: 0, limit: 1,
     response_length: 'medium',
-  }
+  })
   const text = await call(args)
   assert.match(text, /Found 1 match in 1 line/)
   const endOfWindow = await call({ action: 'read_range', doc_id: docId(text), start: 2, end: 2 })

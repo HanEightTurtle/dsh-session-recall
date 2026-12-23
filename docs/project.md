@@ -17,7 +17,8 @@ The plugin never writes session history, triggers compaction, injects context au
 ## Scope and constraints
 
 - The current session is always readable. Other sessions require an exact, nonempty match between the original immutable `SessionHeader.cwd` values on both sides; missing and unauthorized targets share one failure message. Cached reads revalidate the target.
-- `compact` selects native summaries, their replaced inputs and prune originals. `all` requires an explicit `session_id`; `checkpoint_seq` opens one checkpoint without recursively expanding older checkpoints. `list` is metadata-only and cannot search message bodies.
+- `compact` (the default without `session_id`, or with `scope: "compact"`) selects native summaries, their replaced inputs and prune originals. `all` is the default with an explicit `session_id`; `checkpoint_seq` opens one checkpoint without recursively expanding older checkpoints. `list` is metadata-only and cannot search message bodies.
+- Public calls accept only the arguments used by their action; `scope` accepts only `compact`, `group_by` only `turn`, and source sequence bounds are internal to issued cursors.
 - `doc_id` values and cursors are in-memory, bounded and expiring, and belong to the calling Agent and session. Docs and cursors are reclaimed without touching source logs. Public callers follow only the returned `{"cursor":"…"}` object or pass `doc_id` for a fresh document-local action.
 - Default rendering skips reasoning, instructions, boilerplate context, images/files (as placeholders) and historical `session_recall` calls/results. Other tool calls and results remain evidence, with message status tokens `current`, `shadowed`, `compact` and `pruned`.
 - Unknown config fields and invalid values fail plugin load. `response_length` clamps one call's output budgets (`short` default, `medium`, `long`) while retaining the configured ceilings for `long`.

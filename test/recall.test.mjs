@@ -6,6 +6,7 @@ import {
   createCtx,
   fakeAgent,
   FakeSession,
+  internalCursor,
   sessionHeader,
   SIGNAL,
   toolCallEvent,
@@ -103,7 +104,7 @@ test('open and outline limit checkpoint pages, with the same summary templates',
     assert.match(second, new RegExp(`seq=${older.summaryEvent.seq} .*: older checkpoint`))
     assert.doesNotMatch(second, /newer checkpoint|More checkpoints:/)
     assert.match(second, /^Summary \+ inputs: call open with .*"session_id":"current".*"checkpoint_seq":<seq>.*$/m)
-    assert.match(second, /^Summary only: call open with .*"session_id":"current".*"scope":"compact".*"seq_from":<seq>.*"seq_to":<seq>.*$/m)
+    assert.doesNotMatch(second, /Summary only|seq_from|seq_to/)
   }
 })
 
@@ -127,11 +128,15 @@ test('explicit session_id defaults to all events and marks current vs compact', 
   assert.match(text, /2 current/)
 })
 
-test('open with omitted session_id rejects scope all', async () => {
+test('open rejects the removed scope all value', async () => {
   const { runtime, agent } = setup()
   await assert.rejects(
     runtime.execute(agent, { action: 'open', scope: 'all' }, SIGNAL),
-    /scope "all" requires session_id/,
+    /scope must be "compact"/,
+  )
+  await assert.rejects(
+    runtime.execute(agent, { action: 'open', session_id: 'current', scope: 'all' }, SIGNAL),
+    /scope must be "compact"/,
   )
 })
 
@@ -161,7 +166,10 @@ test('current session excludes invoking messages only while their step is open',
     { seq: cutoff, time: 1, type: 'step/start', data: { turn: 2, step: 1 } },
     assistantEvent(cutoff + 1, ['in-progress answer']),
   )
-  const compact = await runtime.execute(agent, { action: 'open', seq_from: 0, response_length: 'long' }, SIGNAL)
+  const summarySeq = events.find(event => event.type === 'compaction/summary').seq
+  const compact = await runtime.execute(agent, {
+    action: 'open', checkpoint_seq: summarySeq, response_length: 'long',
+  }, SIGNAL)
   assert.match(compact, /question one/)
   assert.doesNotMatch(compact, /in-progress answer/)
   const all = await runtime.execute(agent, {
@@ -278,11 +286,11 @@ test('other sessions prefer live snapshots and close persisted read handles', as
 test('outline and literal find paginate through cursors; read_range stays inclusive', async () => {
   const { runtime, agent } = setup({ findContextChars: 30 })
   const call = args => runtime.execute(agent, args, SIGNAL)
-  const open = await call({ action: 'open', seq_from: 0, response_length: 'long' })
+  const open = await call({ action: 'open', session_id: 'current', response_length: 'long' })
   const id = docIdOf(open)
 
   const outline = await call({ action: 'outline', doc_id: id, limit: 2 })
-  assert.match(outline, /Outline \(5 events, \d+ lines\)/)
+  assert.match(outline, /Outline \(7 events, \d+ lines\)/)
   assert.match(outline, /seq=0 user/)
   assert.match(outline, /seq=1 assistant/)
   assert.doesNotMatch(outline, /seq=3 tool_result/)
@@ -292,7 +300,11 @@ test('outline and literal find paginate through cursors; read_range stays inclus
   assert.doesNotMatch(outlinePage, /seq=0 user|seq=6 checkpoint/)
   const outlineEnd = await call(cursorArgs(outlinePage, 'More outline items'))
   assert.match(outlineEnd, /seq=6 checkpoint/)
-  assert.doesNotMatch(outlineEnd, /seq=4 assistant|More outline items:/)
+  assert.match(outlineEnd, /seq=7 user/)
+  assert.doesNotMatch(outlineEnd, /seq=4 assistant/)
+  const outlineLast = await call(cursorArgs(outlineEnd, 'More outline items'))
+  assert.match(outlineLast, /seq=9 user/)
+  assert.doesNotMatch(outlineLast, /More outline items:/)
 
   const foundCase = await call({
     action: 'find', doc_id: id, pattern: 'LINE', case_sensitive: true,
@@ -346,9 +358,9 @@ test('both find modes suggest a new document search in the original source selec
   const persisted = new Map([['prior', { header: sessionHeader('prior'), events: prior }]])
   const { runtime, agent } = setup({ maxDocumentChars: 1_000 }, { persisted })
   const call = args => runtime.execute(agent, args, SIGNAL)
-  const split = await call({
+  const split = await call(internalCursor(runtime, agent, {
     action: 'open', session_id: 'prior', checkpoint_seq: replacement.seq, seq_from: 1, seq_to: 4,
-  })
+  }))
   assert.match(await call(cursorArgs(split, 'Read more')), /TARGET in the already-read prefix/)
   assert.match(split, /Truncation: event seq=1 continues/)
   const tail = await call(cursorArgs(split, 'More history'))
@@ -358,8 +370,10 @@ test('both find modes suggest a new document search in the original source selec
   assert.doesNotMatch(tail, /already-read prefix|beyond the window/)
   const search = { pattern: 'TARGET', case_sensitive: true }
   const selectionLabel = 'Search selected history (new document)'
-  for (const group_by of ['default', 'turn']) {
-    const miss = await call({ action: 'find', doc_id, group_by, ...search })
+  for (const groupBy of [undefined, 'turn']) {
+    const miss = await call({
+      action: 'find', doc_id, ...(groupBy === undefined ? {} : { group_by: groupBy }), ...search,
+    })
     assert.match(miss, /No matches/)
     const reopened = await call(cursorArgs(miss, selectionLabel))
     const reopenedId = docIdOf(reopened)
@@ -368,9 +382,10 @@ test('both find modes suggest a new document search in the original source selec
     assert.match(reopened, /L2 seq=4: TARGET beyond the window/)
     assert.doesNotMatch(reopened, /before the sequence bounds|already-read prefix|different checkpoint|wrong case|after the sequence bounds|Continue search:/)
 
-    if (group_by === 'default') continue
+    if (groupBy === undefined) continue
     const earlier = await call({
-      action: 'find', doc_id: reopenedId, group_by, pattern: 'target', case_sensitive: true, response_length: 'medium',
+      action: 'find', doc_id: reopenedId, group_by: groupBy,
+      pattern: 'target', case_sensitive: true, response_length: 'medium',
     })
     assert.match(earlier, /No matches in this document window/)
     assert.match(earlier, /Search is limited to this window\. Search selected history \(new document\): /)
@@ -426,15 +441,15 @@ test('read_range resumes split lines without splitting emoji or dropping its inc
 
 test('seq filters, empty compact history and seq window continuation', async () => {
   const { runtime, agent } = setup({ maxDocumentLines: 8 })
-  const filtered = await runtime.execute(agent, {
+  const filtered = await runtime.execute(agent, internalCursor(runtime, agent, {
     action: 'open', seq_from: 3, seq_to: 4, response_length: 'long',
-  }, SIGNAL)
+  }), SIGNAL)
   assert.match(filtered, /\[seq=3 tool_result/)
   assert.doesNotMatch(filtered, /\[seq=0 user/)
-  const empty = await runtime.execute(agent, {
+  const empty = await runtime.execute(agent, internalCursor(runtime, agent, {
     action: 'open', seq_from: 50, seq_to: 60,
-  }, SIGNAL)
-  assert.match(empty, /No events matched seq_from\/seq_to/)
+  }), SIGNAL)
+  assert.match(empty, /No events matched the selected range/)
 
   const noCompactEvents = [userEvent(0, 'plain'), assistantEvent(1, ['reply'])]
   const caller2 = new FakeSession(sessionHeader('session-plain'), noCompactEvents)
@@ -442,16 +457,17 @@ test('seq filters, empty compact history and seq window continuation', async () 
   const runtime2 = new SessionRecallRuntime(ctx2, resolveConfig())
   const none = await runtime2.execute(fakeAgent(caller2), { action: 'open' }, SIGNAL)
   assert.match(none, /No native checkpoints or pruned events/)
-  assert.match(none, /Call open with .*"session_id":"current".*"scope":"all"/)
+  assert.match(none, /Call open with .*"session_id":"current"/)
+  assert.doesNotMatch(none, /"scope":"all"/)
 
   const manyEvents = Array.from({ length: 6 }, (_, seq) => userEvent(seq, `event ${seq}`))
   const caller3 = new FakeSession(sessionHeader('session-window'), manyEvents)
   const ctx3 = createCtx({ liveSessions: [caller3] })
   const runtime3 = new SessionRecallRuntime(ctx3, resolveConfig({ maxDocumentLines: 8 }))
   const windowAgent = fakeAgent(caller3)
-  const truncated = await runtime3.execute(windowAgent, {
+  const truncated = await runtime3.execute(windowAgent, internalCursor(runtime3, windowAgent, {
     action: 'open', session_id: 'current', seq_to: 4, response_length: 'long',
-  }, SIGNAL)
+  }), SIGNAL)
   assert.match(truncated, /Truncation: window ended before later events/)
   assert.match(truncated, /\[seq=3 user current\]/)
   const continued = await runtime3.execute(windowAgent, cursorArgs(truncated, 'More history'), SIGNAL)
@@ -592,11 +608,11 @@ test('open, find and list reject multiline and oversized patterns consistently',
   assert.match(open, /Checkpoints \(1, newest first\)/)
   assert.match(await call({ action: 'list', pattern: '' }), /1 matching/)
   const doc_id = docIdOf(open)
-  for (const action of ['open', 'find', 'list']) {
+  for (const [action, extra] of [['open', {}], ['find', { doc_id }], ['list', {}]]) {
     for (const pattern of ['\n', '\rline', 'line\n']) {
-      await assert.rejects(call({ action, doc_id, pattern }), /pattern must be a single line/)
+      await assert.rejects(call({ action, ...extra, pattern }), /pattern must be a single line/)
     }
-    await assert.rejects(call({ action, doc_id, pattern: ' '.repeat(513) }), /at most 512 UTF-16 code units/)
+    await assert.rejects(call({ action, ...extra, pattern: ' '.repeat(513) }), /at most 512 UTF-16 code units/)
   }
 })
 

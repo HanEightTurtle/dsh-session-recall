@@ -32,7 +32,7 @@ An event is a **native compaction replacement** only when all hold:
 
 The removed nodes join `compactShadowed`. A tool-result replacement preceded by a matching `compaction/prune` and citing the removed result records a prune predecessor; unrelated rewrites only affect surface status.
 
-`compact` selects native summaries, checkpoint inputs, and prune originals. `all` selects surface message history plus native summaries. `checkpoint_seq` selects one summary and its actual input set, following prune predecessors but not recursing into older checkpoints. Inclusive `seq_from`/`seq_to` further bound the selection. Transcript windows use log order; the compact index lists checkpoints newest first and retains stable summary/replacement seqs even when a summary falls outside the line window.
+`compact` selects native summaries, checkpoint inputs, and prune originals. `all` selects surface message history plus native summaries and is the default when an explicit `session_id` is given; `scope: "compact"` selects the compact view explicitly. `checkpoint_seq` selects one summary and its actual input set, following prune predecessors but not recursing into older checkpoints. Transcript windows use log order; the compact index lists checkpoints newest first and retains stable summary/replacement seqs even when a summary falls outside the line window. Internal continuation requests may carry inclusive source sequence bounds (`seq_from`/`seq_to`); they are not model-facing call arguments.
 
 ## Rendering and windowing
 
@@ -41,6 +41,8 @@ The removed nodes join `compactShadowed`. A tool-result replacement preceded by 
 `open(pattern)` seeks the first literal hit across the filtered source before applying the window budget, then opens at the matching event. If needed it starts inside that event to include a deep hit. Hit counts and line coordinates are local to the new document. Subsequent `find` and `read_range` operate on the fixed lines. Event outline and selected-checkpoint previews use those same lines. The unfiltered checkpoint outline is a source index: entries outside the stored window can have a preview and a seq, but no line locator.
 
 The window builder prefers whole events. A later event that does not fit starts the next window; an oversized first event returns an in-event body cursor. Internally, these use an event seq and UTF-16 body offset; document-local reads instead use a line and UTF-16 line offset. The formatter stores these coordinates, filters, and output options server-side. Public callers use only `{ "cursor": "…" }` for the continuation. Cached requests contain no document bodies. A source cursor reopens the authorized source; document-local cursors refer to the same bounded snapshot.
+
+Direct calls accept only arguments used by the selected action. Hidden cursor fields (`seq_from`, `seq_to`, `event_offset`, `char_offset`, and `start` outside `read_range`) are accepted only inside issued cursors; `scope` accepts only `compact` and `group_by` only `turn`.
 
 ## Turn navigation
 

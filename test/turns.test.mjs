@@ -3,7 +3,7 @@ import test from 'node:test'
 import { resolveConfig } from '../lib/config.js'
 import { SessionRecallRuntime } from '../lib/runtime.js'
 import {
-  appendNativeCompaction, assistantEvent, createCtx, fakeAgent, FakeSession, sessionHeader,
+  appendNativeCompaction, assistantEvent, createCtx, fakeAgent, FakeSession, internalCursor, sessionHeader,
   SIGNAL, toolResultEvent, userEvent,
 } from './helpers.mjs'
 
@@ -11,7 +11,7 @@ function setup(events, options = {}) {
   const session = new FakeSession(sessionHeader('caller'), events)
   const runtime = new SessionRecallRuntime(createCtx({ liveSessions: [session] }), resolveConfig(options))
   const agent = fakeAgent(session)
-  return { session, call: args => runtime.execute(agent, args, SIGNAL) }
+  return { session, runtime, agent, call: args => runtime.execute(agent, args, SIGNAL) }
 }
 
 const begin = (seq, turn) => ({ seq, type: 'turn/start', data: { turn } })
@@ -68,8 +68,8 @@ test('turn outline uses native boundaries and settled text, with directly readab
 
   const old = await call(args)
   assert.match(old, /Outline \(\d+ events/)
-  assert.equal(await call({ ...args, group_by: 'default' }), old)
-  await assert.rejects(call({ ...args, group_by: 'role' }), /group_by must be default or turn/)
+  await assert.rejects(call({ ...args, group_by: 'default' }), /group_by must be "turn"/)
+  await assert.rejects(call({ ...args, group_by: 'role' }), /group_by must be "turn"/)
 })
 
 test('grouped find counts literal role hits, pages whole groups, and preserves UTF-16 read cursors', async () => {
@@ -110,7 +110,9 @@ test('grouped find counts literal role hits, pages whole groups, and preserves U
   const moreTurns = await call(cursorArgs(outline, 'More turns'))
   assert.match(moreTurns, /Turn 2 turn_seq=7/)
   assert.doesNotMatch(moreTurns, /Turn 1 turn_seq=0|More turns:/)
-  const plain = await call({ ...query, group_by: 'default' })
+  const plainQuery = { ...query }
+  delete plainQuery.group_by
+  const plain = await call(plainQuery)
   assert.match(plain, /L2 seq=1 char_offset=0: Needle question/)
   assert.doesNotMatch(plain, /turn_seq/)
   const nextLine = await call(cursorArgs(plain, '7 more matching lines'))
@@ -119,7 +121,7 @@ test('grouped find counts literal role hits, pages whole groups, and preserves U
 })
 
 test('filtered, truncated and search-focused turn previews never substitute or leak absent text', async () => {
-  const { call } = setup([
+  const { runtime, agent, call } = setup([
     begin(0, 1), userEvent(1, 'QUESTION_NOT_VISIBLE_IN_FOCUS'), reply(2, 1, ['EARLIER_PROGRESS']),
     reply(3, 1, [tool('scan', 'ARGS_NOT_VISIBLE_IN_FOCUS'), `ANSWER_HEAD ${'x'.repeat(2_200)} 😀 FOCUS_HIT\nvisible ending`]),
     end(4, 1),
@@ -134,7 +136,9 @@ test('filtered, truncated and search-focused turn previews never substitute or l
   assert.match(preview, /Prompt .*QUESTION_NOT_VISIBLE_IN_FOCUS/)
   assert.doesNotMatch(preview, /  Answer |EARLIER_PROGRESS|ANSWER_HEAD/)
 
-  const middle = await call({ action: 'open', session_id: 'current', seq_from: 2, seq_to: 2 })
+  const middle = await call(internalCursor(runtime, agent, {
+    action: 'open', session_id: 'current', seq_from: 2, seq_to: 2,
+  }))
   const partial = await call({ action: 'outline', doc_id: docId(middle), group_by: 'turn' })
   assert.match(partial, /Turn 1 turn_seq=0 .*\(completed, partial\)/)
   assert.doesNotMatch(partial, /Prompt |Answer |QUESTION_NOT_VISIBLE|FOCUS_HIT/)
@@ -168,7 +172,7 @@ test('native prune replacements belong to the original turn; checkpoints remain 
   const { summaryEvent } = appendNativeCompaction(events, {
     startSeq: 1, endSeq: 4, shadowedSeqs: [1, 2, 9, 4], summaryText: 'Needle checkpoint',
   })
-  const { call } = setup(events)
+  const { runtime, agent, call } = setup(events)
   const compact = await call({ action: 'open' })
   assert.match(compact, /Checkpoints \(1, newest first\)/)
   const doc_id = docId(compact)
@@ -180,13 +184,17 @@ test('native prune replacements belong to the original turn; checkpoints remain 
   assert.match(grouped, /Found 3 matches in 3 lines .*\(1 turn, 1 outside-turn event\)/)
   assert.match(grouped, /Hits: 2 in 2 lines \(tool_result=2\)/)
   assert.match(grouped, new RegExp(`Outside turn: L\\d+ seq=${summaryEvent.seq} checkpoint`))
-  const shortened = await call({ action: 'open', session_id: 'current', seq_from: 9, seq_to: 9 })
+  const shortened = await call(internalCursor(runtime, agent, {
+    action: 'open', session_id: 'current', seq_from: 9, seq_to: 9,
+  }))
   const replacement = await call({ action: 'find', group_by: 'turn', doc_id: docId(shortened), pattern: 'shortened' })
   assert.match(replacement, /Turn 1 turn_seq=0 .*\(completed, partial\)/)
   assert.match(replacement, /tool_result L2 seq=9: Needle shortened/)
   assert.match(await call(cursorArgs(replacement, 'Read hit')), /^2: shortened$/m)
   assert.doesNotMatch(replacement, /Turn 2|^Outside turn:|^  Prompt|^  Answer/m)
-  const summary = await call({ action: 'open', checkpoint_seq: summaryEvent.seq, seq_from: summaryEvent.seq })
+  const summary = await call(internalCursor(runtime, agent, {
+    action: 'open', checkpoint_seq: summaryEvent.seq, seq_from: summaryEvent.seq,
+  }))
   assert.match(await call({ action: 'outline', group_by: 'turn', doc_id: docId(summary) }), /No native turns represented/)
 })
 
@@ -201,10 +209,10 @@ test('a late prune rewrite outside the window marks its original turn partial', 
     }),
     reply(10, 2, ['new answer']), end(11, 2),
   ]
-  const { call } = setup(events)
-  const windowed = await call({
+  const { runtime, agent, call } = setup(events)
+  const windowed = await call(internalCursor(runtime, agent, {
     action: 'open', session_id: 'current', seq_from: 0, seq_to: 5, response_length: 'long',
-  })
+  }))
   const windowedOutline = await call({ action: 'outline', group_by: 'turn', doc_id: docId(windowed) })
   assert.match(windowedOutline, /Turn 1 turn_seq=0 .*\(completed, partial\)/)
   const full = await call({ action: 'open', session_id: 'current', response_length: 'long' })
