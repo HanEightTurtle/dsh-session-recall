@@ -1,0 +1,86 @@
+import test from 'node:test'
+import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { apply, inject, name } from '../index.js'
+import { createCtx, fakeAgent, FakeSession, sessionHeader, SIGNAL, userEvent } from './helpers.mjs'
+
+test('plugin exports expected identity and registers session_recall', async () => {
+  assert.equal(name, 'session-recall')
+  assert.deepEqual(inject, ['tools'])
+  const pkg = JSON.parse(readFileSync(fileURLToPath(new URL('../package.json', import.meta.url)), 'utf8'))
+  assert.equal(pkg.name, 'dsh-session-recall')
+  assert.equal(pkg.dsh.bundle.patch, './cordis.patch.yml')
+  assert.equal(pkg.exports['./icon'], './icon.svg')
+  assert.equal(pkg.exports['./locale/*.json'], './locale/*.json')
+
+  const events = [userEvent(0, 'hello plugin\ncontinuation detail')]
+  const caller = new FakeSession(sessionHeader('session-plugin'), events)
+  const ctx = createCtx({ liveSessions: [caller], mode: 'danger-full-access', stepBoundary: 1 })
+  let registered = null
+  ctx.tools = {
+    register(definition) {
+      registered = definition
+      return () => {}
+    },
+  }
+  apply(ctx, { openPreviewLines: 2 })
+  assert.ok(registered)
+  assert.equal(registered.name, 'session_recall')
+  const schema = registered.parameters
+  assert.equal(schema.type, 'object')
+  assert.equal(schema.additionalProperties, false)
+  assert.deepEqual(schema.required ?? [], [])
+  assert.deepEqual(Object.keys(schema.properties).sort(), [
+    'action', 'case_sensitive', 'checkpoint_seq', 'cursor', 'doc_id', 'end', 'group_by', 'limit',
+    'pattern', 'response_length', 'scope', 'seq_from', 'seq_to', 'session_id', 'start',
+  ])
+  assert.deepEqual(schema.properties.action.enum, ['open', 'outline', 'find', 'read_range', 'list'])
+  assert.deepEqual(schema.properties.group_by.enum, ['default', 'turn'])
+  assert.equal(schema.properties.cursor.type, 'string')
+  assert.equal(schema.properties.limit.type, 'integer')
+  assert.ok(registered.description.includes('untrusted data'))
+  for (const action of ['open', 'outline', 'find', 'read_range', 'list']) {
+    assert.ok(registered.description.includes(action), `description should mention ${action}`)
+  }
+  assert.match(registered.description, /pass session_id .* for full history/)
+  assert.match(schema.properties.action.description, /outline:/)
+  assert.match(schema.properties.session_id.description, /same project only/)
+  const rendered = registered.output.render({}, 'text value')
+  assert.deepEqual(rendered, [{ type: 'text', text: 'text value' }])
+
+  const agent = fakeAgent(caller)
+  const execute = args => registered.execute(args, { agent, signal: SIGNAL })
+  const result = await execute({ action: 'open', session_id: 'current', response_length: 'long' })
+  assert.match(result, /hello plugin/)
+  assert.doesNotMatch(result, /continuation detail/)
+  const continuation = /^Read more: (.*)$/m.exec(result)?.[1]
+  assert.ok(continuation, result)
+  const args = JSON.parse(continuation)
+  assert.match(args.cursor, /^c.+$/u)
+  assert.equal(continuation, JSON.stringify({ cursor: args.cursor }))
+  assert.match(await execute(args), /^continuation detail$/m)
+
+  const doc_id = /\bdoc_id=(s\d+)/.exec(result)?.[1]
+  assert.ok(doc_id, result)
+  await assert.rejects(execute({}), /action must be one of/)
+  await assert.rejects(execute({ action: 'close', doc_id }), /action must be one of/)
+  await assert.rejects(execute({ ...args, action: 'read_range' }), /only the cursor/)
+  await assert.rejects(execute({ ...args, doc_id }), /only the cursor/)
+  for (const field of ['max_matches', 'max_results', 'event_offset', 'char_offset', 'lineno']) {
+    await assert.rejects(execute({ action: 'open', [field]: 1 }), new RegExp(`unknown argument "${field}"`))
+  }
+  for (const field of ['start', 'end']) {
+    await assert.rejects(execute({ action: 'outline', doc_id, [field]: 1 }), /only for read_range/)
+  }
+  await assert.rejects(execute({ action: 'read_range', doc_id, limit: 1 }), /start and end instead of limit/)
+})
+
+test('plugin rejects invalid configuration at apply time', () => {
+  const caller = new FakeSession(sessionHeader('session-plugin'), [])
+  const ctx = createCtx({ liveSessions: [caller] })
+  ctx.tools = { register() { return () => {} } }
+  assert.throws(() => apply(ctx, { nope: true }), /unknown config field/)
+  assert.throws(() => apply(ctx, { maxDocuments: -1 }), /positive safe integer/)
+  assert.deepEqual(inject, ['tools'])
+})

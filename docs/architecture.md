@@ -1,0 +1,60 @@
+# Architecture
+
+`dsh-session-recall` is a host-only DSH bundle. `index.js` registers one tool definition and creates one runtime object; the plugin imports no host package and has no runtime dependencies.
+
+## Module split
+
+| File | Role |
+| --- | --- |
+| `index.js` | Reads config, constructs the runtime, registers `session_recall`, clears caches on plugin disposal. |
+| `lib/config.js` | Defaults, strict config validation and `response_length` budget profiles. |
+| `lib/source.js` | Session headers, original project boundary, live/persisted reads, active-step cutoff, and cached list titles. |
+| `lib/surface.js` | Replays `append`/`replace` and records native summary links and prune predecessors. |
+| `lib/render.js` | Projects message events and native summaries into line-addressable text. |
+| `lib/document.js` | Filters exact source events, locates the first search hit, and builds a bounded window with a source cursor. |
+| `lib/cursors.js` | Issues opaque, bounded, expiring links to internal requests for each Agent and caller session. |
+| `lib/turns.js` | Folds native turn boundaries and maps prompt, answer and tool provenance onto the window's visible lines. |
+| `lib/actions.js` | Formats previews, outline pages, literal find results, read ranges, list pages and headers. |
+| `lib/runtime.js` | Per-agent document store (capacity, TTL), action dispatch and `open` orchestration. |
+| `lib/tool.js` | Model-facing tool schema, description and output renderer. |
+| `lib/text.js` | Surrogate-safe cuts, line splitting, previews, and literal matching. |
+| `lib/services.js` | Optional Cordis service lookup without imports. |
+
+## Scope selection
+
+DSH owns the append-only log and its compaction records. `replaySessionSurface` follows positional `append`/`replace` operations only on surface-eligible message events; it rejects a replacement range absent from the current surface. Ignorable extension records do not change the surface, even if their opaque metadata contains a `surfaceOp` field. The plugin persists no index and never compacts or summarizes on its own.
+
+An event is a **native compaction replacement** only when all hold:
+
+- it is a `user/message` with `surfaceOp: { op: 'replace', startSeq, endSeq }`;
+- `data.source.kind === 'compact-checkpoint'`;
+- `sourceEventSeqs` cites a previously seen `compaction/summary` event whose `data.compactionId` equals `data.source.compactionId`.
+
+The removed nodes join `compactShadowed`. A tool-result replacement preceded by a matching `compaction/prune` and citing the removed result records a prune predecessor; unrelated rewrites only affect surface status.
+
+`compact` selects native summaries, checkpoint inputs, and prune originals. `all` selects surface message history plus native summaries. `checkpoint_seq` selects one summary and its actual input set, following prune predecessors but not recursing into older checkpoints. Inclusive `seq_from`/`seq_to` further bound the selection. Transcript windows use log order; the compact index lists checkpoints newest first and retains stable summary/replacement seqs even when a summary falls outside the line window.
+
+## Rendering and windowing
+
+`renderEvent` emits a short header plus text. A known replacement checkpoint references the native summary instead of duplicating it. Reasoning, instructions and boilerplate are omitted by default; historical calls/results for this tool are always omitted. Non-text attachments are placeholders.
+
+`open(pattern)` seeks the first literal hit across the filtered source before applying the window budget, then opens at the matching event. If needed it starts inside that event to include a deep hit. Hit counts and line coordinates are local to the new document. Subsequent `find` and `read_range` operate on the fixed lines. Event outline and selected-checkpoint previews use those same lines. The unfiltered checkpoint outline is a source index: entries outside the stored window can have a preview and a seq, but no line locator.
+
+The window builder prefers whole events. A later event that does not fit starts the next window; an oversized first event returns an in-event body cursor. Internally, these use an event seq and UTF-16 body offset; document-local reads instead use a line and UTF-16 line offset. The formatter stores these coordinates, filters, and output options server-side. Public callers use only `{ "cursor": "…" }` for the continuation. Cached requests contain no document bodies. A source cursor reopens the authorized source; document-local cursors refer to the same bounded snapshot.
+
+## Turn navigation
+
+The turn fold runs on the same authorized, active-step-bounded event prefix, not a separate whole-log client projection. Native `turn/start` anchors identity; matching `turn/end` determines state. Human steering stays in its native turn. Native compaction summaries and their replacements stay independent of turns, while native prune replacements follow their original result's turn. A turn may therefore have noncontiguous visible evidence.
+
+Only turns with a visible event enter the document index. For title and answer excerpts, rendered block spans are intersected with actual visible lines after source filtering, search focus and body cursors. Missing or split renderable turn content is marked partial; the fold does not store raw events or off-window preview text. Both search views share literal line matching. Grouped search counts all matching lines in the window before paging groups, and its suggested reads still point to unmodified document lines.
+
+## Reading and authorization
+
+All reads are read-only snapshots:
+
+- Current session: read the live log up to the active step's invoking assistant message, including any earlier overflow compaction. Closed, inherited, or restored steps do not cut the current view.
+- Other sessions: live `ctx.sessions.get(id)` first, else `ctx.sessionPersistence.open(id, 'read')` and a `finally` close. Require contiguous seqs from 0.
+
+Cross-session authorization compares nonempty, immutable `SessionHeader.cwd` values, not file sandbox mode. `open` checks the metadata before opening a stored session and checks the header of the selected live session or read handle before requesting events. Cached read actions check the target again by id. Resolving a cursor dispatches through the same checks; possessing a cursor does not grant access. The plugin uses the same boundary for live and cold sessions.
+
+`list` uses persistence metadata plus live sessions, filters by project before looking up titles, and sorts by creation time and id. A cold title can come from the existing `title` projection cache; an unavailable persistence listing is reported rather than treated as an empty corpus. The plugin does not perform cross-session content search.

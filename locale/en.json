@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Session recall",
+    "description": "Lets the agent read the current session and authorized same-project session history as searchable, line-addressed documents through the read-only session_recall tool. Bare open shows native checkpoints (and pruned evidence); pass session_id (for example \"current\") to read full history. Use outline/find/read_range to browse and search a window, list to find same-project sessions by metadata, and group_by: \"turn\" for native turn navigation. The tool reads only local session logs of the current or same-project sessions when the agent calls it: it makes no extra model requests, sends nothing elsewhere, and does not modify or auto-inject history. When disabled, session_recall is unavailable. Search is within one chosen session; list is metadata-only. In the chat preset, add session_recall to the preset's tool allow list; the standard preset needs no change."
+  }
+}

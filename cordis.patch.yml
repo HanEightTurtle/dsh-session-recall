@@ -1,0 +1,5 @@
+# dsh-session-recall bundle patch: registers the host-only read-only session_recall tool.
+- insert:
+    - id: session-recall
+      name: dsh-session-recall
+      config: {}

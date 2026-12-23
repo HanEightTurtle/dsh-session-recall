@@ -1,0 +1,450 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { resolveConfig } from '../lib/config.js'
+import { SessionRecallRuntime } from '../lib/runtime.js'
+import {
+  appendNativeCompaction, assistantEvent, createCtx, fakeAgent, FakeSession, sessionHeader,
+  SIGNAL, toolCallEvent, toolResultEvent, userEvent,
+} from './helpers.mjs'
+
+function setup(events, config = {}, context = {}) {
+  const caller = new FakeSession(sessionHeader('caller'), events)
+  const ctx = createCtx({ liveSessions: [caller], ...context })
+  const runtime = new SessionRecallRuntime(ctx, resolveConfig(config))
+  const agent = fakeAgent(caller)
+  return { ctx, runtime, agent, call: args => runtime.execute(agent, args, SIGNAL) }
+}
+
+function docId(text) {
+  const match = /\bdoc_id=(s\d+)/.exec(text)
+  assert.ok(match, text)
+  return match[1]
+}
+
+function cursorArgs(text, label) {
+  const marker = `${label}: `
+  const line = text.split('\n').find(line => line.includes(marker))
+  assert.ok(line, text)
+  const payload = line.slice(line.indexOf(marker) + marker.length)
+  const args = JSON.parse(payload)
+  assert.match(args.cursor, /^c.+$/u)
+  assert.equal(payload, JSON.stringify({ cursor: args.cursor }))
+  return args
+}
+
+test('short results keep navigation while details are opt-in', async () => {
+  const events = [userEvent(0, 'Migration error\nOriginal detail')]
+  appendNativeCompaction(events, { startSeq: 0, endSeq: 0, shadowedSeqs: [0], summaryText: 'Migration reviewed' })
+  const { call } = setup(events, {}, { titles: new Map([['caller', 'Migration review']]) })
+  const index = await call({ action: 'open' })
+  assert.match(index, /Checkpoints \(1, newest first\)/)
+  assert.match(index, /Summary \+ inputs: call open with .*"checkpoint_seq":<seq>/)
+  assert.doesNotMatch(index, /Summary only:|^Session:|^Scope:|^Size:/m)
+
+  const opened = await call({ action: 'open', pattern: 'migration error' })
+  assert.match(opened, /^doc_id=s\d+ \(session:\/\/current\/compact\) title="Migration review" — \d+ lines$/m)
+  assert.match(opened, /^L2 seq=0: Migration error$/m)
+  assert.doesNotMatch(opened, /char_offset=|Read hit:|created=/)
+  const read = { action: 'read_range', doc_id: docId(opened), start: 2, end: 3 }
+  const text = await call(read)
+  assert.match(text, /2: Migration error\n3: Original detail/)
+  assert.doesNotMatch(text, /\(\d+ chars\)/)
+  assert.match(await call({ ...read, response_length: 'medium' }), /\(\d+ chars\)/)
+
+  const detailed = await call({ action: 'open', response_length: 'medium' })
+  assert.match(detailed, /^Session: .*created=/m)
+  assert.match(detailed, /^Size: \d+ lines, \d+ chars/m)
+  assert.match(detailed, /Summary only: call open with .*"seq_to":<seq>/)
+  assert.doesNotMatch(await call({ action: 'list' }), /created=/)
+  assert.match(await call({ action: 'list', response_length: 'medium' }), /created=/)
+})
+
+test('an implicit compact miss offers a wider search retaining the pattern, case and limit', async () => {
+  const query = { action: 'open', pattern: 'Active evidence', case_sensitive: true, limit: 1 }
+  for (const compacted of [false, true]) {
+    const events = [userEvent(0, 'Old conversation')]
+    if (compacted) appendNativeCompaction(events, { startSeq: 0, endSeq: 0, shadowedSeqs: [0] })
+    events.push(userEvent(events.length, 'active evidence in the wrong case'))
+    events.push(userEvent(events.length, `${query.pattern}\nActive evidence second line`))
+    const { call } = setup(events)
+    const miss = await call(query)
+    assert.doesNotMatch(miss, /^L\d+ seq=\d+: Active evidence/m)
+    const widened = await call(cursorArgs(miss, 'Search all history'))
+    assert.match(widened, /Found 2 matches in 2 lines/)
+    assert.match(widened, /^L\d+ seq=\d+: Active evidence$/m)
+    assert.doesNotMatch(widened, /wrong case|second line/)
+    const next = await call(cursorArgs(widened, '1 more matching line'))
+    assert.match(next, /^L\d+ seq=\d+: Active evidence second line$/m)
+    for (const bounds of [{ session_id: 'current', scope: 'compact' }, { scope: 'compact' }, { seq_from: 0 }, { seq_to: 0 }]) {
+      assert.doesNotMatch(await call({ ...query, ...bounds }), /Search all history:/)
+    }
+    assert.match(await call({ ...query, session_id: 'current' }), /^L\d+ seq=\d+: Active evidence$/m)
+  }
+})
+
+test('checkpoint outline identifies cold session and uses native summary and exact source membership', async () => {
+  const events = [
+    userEvent(0, 'old original'), assistantEvent(1, ['old reply']),
+    userEvent(2, 'selected question'), assistantEvent(3, ['selected reply']), userEvent(4, 'retained tail'),
+  ]
+  const first = appendNativeCompaction(events, {
+    startSeq: 0, endSeq: 1, shadowedSeqs: [0, 1], summaryText: 'first summary',
+  })
+  const second = appendNativeCompaction(events, {
+    startSeq: first.replacement.seq, endSeq: 3,
+    shadowedSeqs: [first.replacement.seq, 2, 3], summaryText: 'second summary',
+  })
+  const persisted = new Map([['prior', { header: sessionHeader('prior'), events }]])
+  const { call } = setup([], {}, { persisted })
+  const overview = await call({ action: 'open', session_id: 'prior', scope: 'compact', limit: 1 })
+  assert.match(overview, /Checkpoints \(2, newest first\)/)
+  assert.match(overview, /second summary/)
+  assert.doesNotMatch(overview, /first summary|selected reply/)
+  assert.match(overview, /call open with .*"session_id":"prior".*"checkpoint_seq":<seq>/)
+  const older = await call(cursorArgs(overview, 'More checkpoints'))
+  assert.match(older, /first summary/)
+  assert.doesNotMatch(older, /second summary|More checkpoints:/)
+
+  const selected = await call({ action: 'open', session_id: 'prior', checkpoint_seq: second.replacement.seq, response_length: 'long' })
+  assert.match(selected, new RegExp(`session://prior/compact/${second.summaryEvent.seq}`))
+  assert.match(selected, /selected question|selected reply/)
+  assert.match(selected, /See native summary seq=6/)
+  assert.doesNotMatch(selected, /old original|retained tail/)
+  for (const scope of ['compact', 'all']) {
+    const summary = await call({
+      action: 'open', session_id: 'prior', scope, seq_from: first.summaryEvent.seq, seq_to: first.summaryEvent.seq,
+      pattern: 'first summary',
+    })
+    assert.match(summary, /L2 seq=6: first summary/)
+  }
+  await assert.rejects(call({ action: 'open', session_id: 'prior', checkpoint_seq: 4 }), /No native checkpoint/)
+})
+
+test('selected checkpoint previews use only the summary text in the document window', async () => {
+  const events = [userEvent(0, `checkpoint input ${'y'.repeat(1_500)}`)]
+  const { summaryEvent } = appendNativeCompaction(events, {
+    startSeq: 0, endSeq: 0, shadowedSeqs: [0], summaryText: `summary head ${'x'.repeat(1_500)} SUMMARY_TAIL`,
+  })
+  const { call } = setup(events, { maxDocumentChars: 1_000 })
+  const args = { action: 'open', checkpoint_seq: summaryEvent.seq }
+  for (const bounds of [{ seq_to: 0 }, {}]) {
+    const opened = await call({ ...args, ...bounds })
+    assert.match(opened, /Checkpoint: seq=2/)
+    assert.doesNotMatch(opened, /summary head|SUMMARY_TAIL/)
+    const body = await call({ action: 'read_range', doc_id: docId(opened), start: 2, end: 2 })
+    assert.match(body, /checkpoint input/)
+  }
+
+  const focused = await call({ ...args, pattern: 'SUMMARY_TAIL' })
+  assert.match(focused, /^Checkpoint: seq=2 .*SUMMARY_TAIL/m)
+  assert.doesNotMatch(focused, /summary head/)
+
+  // The unfiltered compact index is a source index, not a document preview.
+  const index = await call({ action: 'open' })
+  assert.match(index, /Checkpoints \(1, newest first\)/)
+  assert.match(index, /^seq=2 .*summary head/m)
+  assert.match(index, /Summary only: call open with .*"session_id":"current".*"scope":"compact".*"seq_from":<seq>.*"seq_to":<seq>/)
+  const summaryOnly = await call({
+    action: 'open', session_id: 'current', scope: 'compact', seq_from: summaryEvent.seq, seq_to: summaryEvent.seq,
+  })
+  assert.match(summaryOnly, /\[seq=2 checkpoint /)
+  assert.doesNotMatch(summaryOnly, /checkpoint input/)
+  const read = await call({ action: 'read_range', doc_id: docId(summaryOnly), start: 2, end: 2 })
+  assert.match(read, /^2: summary head/m)
+  assert.doesNotMatch(read, /checkpoint input/)
+})
+
+test('prune-only logs retain original evidence and a later checkpoint follows the prune link', async () => {
+  const events = [
+    userEvent(0, 'question'), assistantEvent(1, ['finding evidence']), toolCallEvent(2, 'read-id', 'read', '{}'),
+    toolResultEvent(3, 'read-id', ['the original evidence'], { sourceEventSeqs: [2] }),
+    { seq: 4, type: 'compaction/prune', data: { shadowedRange: { start: 3, end: 3 }, shadowedSeqs: [3] } },
+    toolResultEvent(5, 'read-id', ['shortened output'], {
+      surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 }, sourceEventSeqs: [3],
+    }),
+  ]
+  const { call } = setup(events)
+  const pruned = await call({ action: 'open', pattern: 'original evidence' })
+  assert.match(pruned, /L2 seq=3: the original evidence/)
+  const evidence = await call({ action: 'read_range', doc_id: docId(pruned), start: 1, end: 2 })
+  assert.match(evidence, /\[seq=3 tool_result name=read pruned\]/)
+  const cp = appendNativeCompaction(events, { startSeq: 0, endSeq: 5, shadowedSeqs: [0, 1, 5] })
+  const linked = await call({ action: 'open', checkpoint_seq: cp.summaryEvent.seq, pattern: 'original evidence' })
+  assert.match(linked, /seq=3: the original evidence/)
+})
+
+test('open searches past a full initial window and focuses on a match inside a huge line', async () => {
+  const inner = `old-only prefix ${'x'.repeat(9_000)}NEEDLE at the end`
+  const { call } = setup([
+    userEvent(0, inner), userEvent(1, 'later unique evidence'),
+  ], { maxDocumentChars: 1_000 })
+  const later = await call({ action: 'open', session_id: 'current', pattern: 'later unique' })
+  assert.match(later, /L2 seq=1: later unique evidence/)
+  const focused = await call({ action: 'open', session_id: 'current', pattern: 'NEEDLE', case_sensitive: true })
+  assert.match(focused, /L2 seq=0: .*NEEDLE/)
+  const doc_id = docId(focused)
+  const hit = await call(cursorArgs(focused, 'Read hit'))
+  assert.equal(docId(hit), doc_id)
+  assert.match(hit, /^2: NEEDLE at the end$/m)
+  const outline = await call({ action: 'outline', doc_id })
+  assert.match(outline, /^L1 seq=0 .*NEEDLE/m)
+  assert.doesNotMatch(outline, /old-only prefix/)
+})
+
+test('open search honors the source sequence bound and returns local document coordinates', async () => {
+  const { call } = setup([userEvent(0, 'target once'), userEvent(1, 'target twice')])
+  const answer = await call({ action: 'open', session_id: 'current', pattern: 'target', seq_from: 1 })
+  assert.match(answer, /L2 seq=1: target twice/)
+  assert.doesNotMatch(answer, /target once/)
+})
+
+test('a split event resumes at the exact UTF-16 body boundary and retains the upper bound', async () => {
+  const prefix = 'first-window-only '
+  const first = prefix + 'x'.repeat(1_000 - '[seq=0 user current]'.length - 2 - prefix.length)
+  const suffix = `😀${'y'.repeat(150)} end of event`
+  const { call } = setup([userEvent(0, first + suffix), userEvent(1, 'outside requested range')], { maxDocumentChars: 1_000 })
+  const text = await call({ action: 'open', session_id: 'current', seq_to: 0 })
+  assert.match(text, /event seq=0 continues/)
+  const read = await call({ action: 'read_range', doc_id: docId(text), start: 2, end: 2 })
+  assert.equal(/^2: (.*)$/m.exec(read)?.[1], first)
+  const next = await call(cursorArgs(text, 'More history'))
+  assert.equal(/^2: (.*)$/m.exec(next)?.[1], suffix)
+  assert.doesNotMatch(next, /outside requested range|More history:/)
+  const outline = await call({ action: 'outline', doc_id: docId(next) })
+  assert.match(outline, /^L1 seq=0 user current: 😀y/m)
+  assert.doesNotMatch(outline, /first-window-only/)
+})
+
+test('preview, read and selected-history continuations preserve the selected detail level and source range', async () => {
+  const { call } = setup([userEvent(0, `TARGET ${'x'.repeat(1_300)}\ninside range`), userEvent(1, 'outside range')],
+    { maxDocumentChars: 1_000, openPreviewChars: 80 })
+  const source = { action: 'open', session_id: 'current', seq_to: 0, response_length: 'medium' }
+  const preview = await call(source)
+  const doc_id = docId(preview)
+  const more = await call(cursorArgs(preview, 'Read more'))
+  assert.equal(docId(more), doc_id)
+  assert.match(more, /^Read doc_id=s\d+ lines 2-2 of 2 \(\d+ chars\):$/m)
+  assert.match(more, /^2: TARGET /m)
+  const read = await call({ action: 'read_range', doc_id, start: 2, end: 2, response_length: 'medium' })
+  for (const text of [preview, read]) {
+    const next = await call(cursorArgs(text, 'More history'))
+    assert.match(next, /^Session: .*created=/m)
+    assert.doesNotMatch(next, /outside range|More history:/)
+    const nextBody = await call({ action: 'read_range', doc_id: docId(next), start: 3, end: 3 })
+    assert.match(nextBody, /^3: inside range$/m)
+  }
+  const find = await call({ action: 'find', doc_id, pattern: 'outside range', response_length: 'medium' })
+  assert.match(find, /^Search is limited to this window\. Search selected history \(new document\): /m)
+  const selected = await call(cursorArgs(find, 'Search selected history (new document)'))
+  assert.notEqual(docId(selected), doc_id)
+  assert.match(selected, /^Scope: all —/m)
+  assert.match(selected, /No matches in the selected history/)
+})
+
+test('search continuation retains range, case, limit and detail while revisiting a literal that crosses a cut', async () => {
+  const bodyRoom = 1_000 - '[seq=0 user current]'.length - 1
+  const prefix = 'TARGET '
+  const overlapStart = bodyRoom - 'TARGET'.length + 1
+  const body = `${prefix}${'x'.repeat(overlapStart - 1 - prefix.length)}😀TARGET at the edge\nlowercase target\nTARGET next hit\nTARGET third hit`
+  const { call } = setup([userEvent(0, body), userEvent(1, 'TARGET in another event')], { maxDocumentChars: 1_000 })
+  const args = {
+    action: 'open', session_id: 'current', pattern: 'TARGET', case_sensitive: true, seq_to: 0, limit: 1,
+    response_length: 'medium',
+  }
+  const text = await call(args)
+  assert.match(text, /Found 1 match in 1 line/)
+  const endOfWindow = await call({ action: 'read_range', doc_id: docId(text), start: 2, end: 2 })
+  assert.equal(/^2: (.*)$/m.exec(endOfWindow)?.[1], body.slice(0, bodyRoom))
+  const ordinary = await call(cursorArgs(endOfWindow, 'More history'))
+  assert.equal(/^2: (.*)$/m.exec(ordinary)?.[1], body.slice(bodyRoom).split('\n', 1)[0])
+  assert.doesNotMatch(ordinary, /Continue search:|TARGET in another event/)
+
+  const next = await call(cursorArgs(text, 'Continue search'))
+  assert.match(next, /Found 3 matches in 3 lines/)
+  assert.match(next, /^L2 seq=0 char_offset=0: TARGET at the edge$/m)
+  assert.doesNotMatch(next, /lowercase target|TARGET next hit|TARGET third hit|TARGET in another event/)
+  const pageTwo = await call(cursorArgs(next, '2 more matching lines'))
+  assert.match(pageTwo, /^L\d+ seq=0 char_offset=0: TARGET next hit$/m)
+  assert.doesNotMatch(pageTwo, /TARGET at the edge|TARGET third hit/)
+  const pageThree = await call(cursorArgs(pageTwo, '1 more matching line'))
+  assert.match(pageThree, /^L\d+ seq=0 char_offset=0: TARGET third hit$/m)
+  assert.doesNotMatch(pageThree, /more matching line/)
+})
+
+test('search continuation does not repeat a complete emoji at the window cut', async () => {
+  const bodyRoom = 1_000 - '[seq=0 user current]'.length - 1
+  const { call } = setup([userEvent(0, `${'x'.repeat(bodyRoom - 2)}😀 remaining body`)], { maxDocumentChars: 1_000 })
+  const args = { action: 'open', session_id: 'current', pattern: '😀' }
+  const first = await call(args)
+  assert.match(first, /Found 1 match in 1 line/)
+  const next = await call(cursorArgs(first, 'Continue search'))
+  assert.match(next, /No matches in the selected history/)
+  const body = await call({ action: 'read_range', doc_id: docId(next), start: 2, end: 2 })
+  assert.equal(/^2: (.*)$/m.exec(body)?.[1], ' remaining body')
+})
+
+test('search continuation does not rematch an already-passed event header', async () => {
+  const body = `current hello ${'x'.repeat(1_600)}`
+  const { call } = setup([userEvent(0, body)], { maxDocumentChars: 1_000 })
+  const first = await call({
+    action: 'open', session_id: 'current', pattern: 'current', response_length: 'long',
+  })
+  assert.match(first, /^L1 seq=0 char_offset=\d+: \[seq=0 user current\]$/m)
+  assert.match(first, /^L2 seq=0 char_offset=0: current hello/m)
+  const second = await call(cursorArgs(first, 'Continue search'))
+  assert.match(second, /No matches in the selected history/)
+  assert.doesNotMatch(second, /^L1 seq=0 char_offset=\d+: \[seq=0 user current\]/m)
+  const visibleHeader = await call({ action: 'read_range', doc_id: docId(second), start: 1, end: 1 })
+  assert.match(visibleHeader, /^1: \[seq=0 user current\]$/m)
+})
+
+test('default case-insensitive search follows Unicode simple case folding', async () => {
+  const { call } = setup([userEvent(0, 'Die Straße in Berlin')])
+  const opened = await call({
+    action: 'open', session_id: 'current', pattern: 'STRAẞE', response_length: 'long',
+  })
+  assert.match(opened, /Found 1 match in 1 line/)
+  const doc_id = docId(opened)
+  const found = await call({ action: 'find', doc_id, pattern: 'STRAẞE' })
+  assert.match(found, /Found 1 match in 1 line/)
+  const exact = await call({ action: 'find', doc_id, pattern: 'STRAẞE', case_sensitive: true })
+  assert.match(exact, /No matches/)
+})
+
+test('read pagination resumes without splitting an emoji and preserves the inclusive range end', async () => {
+  const prefix = 'match one '.repeat(4)
+  const { call } = setup([userEvent(0, `${prefix}😀 exact tail`), userEvent(1, 'not in range')], { maxRangeChars: 45 })
+  const doc_id = docId(await call({ action: 'open', session_id: 'current' }))
+  const read = await call({ action: 'read_range', doc_id, start: 2, end: 2 })
+  assert.equal(/^2: (.*)…$/m.exec(read)?.[1], prefix)
+  const next = await call(cursorArgs(read, 'Read more'))
+  assert.equal(docId(next), doc_id)
+  assert.match(next, /^2: 😀 exact tail$/m)
+  assert.doesNotMatch(next, /Read more:|^3:|not in range/m)
+})
+
+test('find and outline cursors keep the document, filters and page size', async () => {
+  const { call } = setup([
+    userEvent(0, 'match one'), userEvent(1, 'match two'), userEvent(2, 'MATCH excluded'), userEvent(3, 'match three'),
+  ])
+  const doc_id = docId(await call({ action: 'open', session_id: 'current' }))
+  const match = await call({ action: 'find', doc_id, pattern: 'match', case_sensitive: true, limit: 1 })
+  assert.match(match, /^L2 seq=0: match one$/m)
+  const next = await call(cursorArgs(match, '2 more matching lines'))
+  assert.match(next, /^L4 seq=1: match two$/m)
+  assert.doesNotMatch(next, /match one|MATCH excluded|match three/)
+  const last = await call(cursorArgs(next, '1 more matching line'))
+  assert.match(last, /^L8 seq=3: match three$/m)
+  assert.doesNotMatch(last, /more matching line/)
+
+  const outline = await call({ action: 'outline', doc_id, limit: 1 })
+  assert.match(outline, /^L1 seq=0 user current: match one$/m)
+  assert.doesNotMatch(outline, /seq=[123]/)
+  const nextOutline = await call(cursorArgs(outline, 'More outline items'))
+  assert.match(nextOutline, /^L3 seq=1 user current: match two$/m)
+  assert.doesNotMatch(nextOutline, /seq=[023]/)
+})
+
+test('list cursors keep the metadata filter, page size and detail', async () => {
+  const cachedTitles = new Map([
+    ['a', 'Shared title a'], ['b', 'Unrelated title'], ['c', 'Shared title c'], ['d', 'Shared title d'],
+  ])
+  const persisted = new Map([...cachedTitles.keys()].map(id => [id, { header: sessionHeader(id), events: [] }]))
+  const { call } = setup([], {}, { persisted, cachedTitles })
+  const list = await call({ action: 'list', pattern: 'shared title', limit: 1, response_length: 'medium' })
+  assert.match(list, /^1\. a \| title="Shared title a" \| persisted \| created=/m)
+  assert.doesNotMatch(list, /^2\./m)
+  const next = await call(cursorArgs(list, 'More sessions'))
+  assert.match(next, /^2\. c \| title="Shared title c" \| persisted \| created=/m)
+  assert.doesNotMatch(next, /^3\.|Unrelated title/m)
+  const last = await call(cursorArgs(next, 'More sessions'))
+  assert.match(last, /^3\. d \| title="Shared title d" \| persisted \| created=/m)
+  assert.doesNotMatch(last, /More sessions:/)
+  assert.match(last, /^Full history: call open with .*"session_id":"<id>".*; checkpoints: call open with .*"scope":"compact".*\(replace <id> with a session id from this list\)\.$/m)
+})
+
+test('find returns a directly readable hit on long lines and skips historical recall output', async () => {
+  const { call } = setup([
+    userEvent(0, `${'x'.repeat(9_500)}needle source`),
+    assistantEvent(1, [{ type: 'tool-call', id: 'old-recall', name: 'session_recall', arguments: '{"pattern":"needle"}' }]),
+    toolCallEvent(2, 'old-recall', 'session_recall', '{}'),
+    toolResultEvent(3, 'old-recall', ['needle repeated in old recall output'], { sourceEventSeqs: [2] }),
+    { seq: 4, type: 'compaction/prune', data: { shadowedRange: { start: 3, end: 3 }, shadowedSeqs: [3] } },
+    toolResultEvent(5, 'old-recall', ['needle repeated in pruned recall output'], {
+      surfaceOp: { op: 'replace', startSeq: 3, endSeq: 3 }, sourceEventSeqs: [3],
+    }),
+    toolCallEvent(6, 'old-recall', 'read', '{}'), // reused id must not change the old result's attribution
+    toolResultEvent(7, 'old-recall', ['different tool evidence'], { sourceEventSeqs: [6] }),
+  ])
+  const doc_id = docId(await call({ action: 'open', session_id: 'current' }))
+  const hit = await call({ action: 'find', doc_id, pattern: 'needle', response_length: 'medium' })
+  assert.match(hit, /Found 1 match in 1 line/)
+  assert.match(hit, /^L2 seq=0 char_offset=9500: .*needle source$/m)
+  const read = await call(cursorArgs(hit, 'Read hit'))
+  assert.equal(docId(read), doc_id)
+  assert.match(read, /^2: needle source$/m)
+  assert.doesNotMatch(read, /different tool evidence|Read more:/)
+  const text = await call({ action: 'read_range', doc_id, start: 3 })
+  assert.match(text, /different tool evidence/)
+  assert.doesNotMatch(text, /session_recall|repeated/)
+})
+
+test('direct and cursor follow-ups revalidate their targets after losing authorization', async () => {
+  const same = { header: sessionHeader('target'), events: [userEvent(0, `prior evidence ${'x'.repeat(1_100)}`)] }
+  const other = { ...same, header: sessionHeader('target', '/workspace/beta') }
+  const persisted = new Map([['target', same]])
+  const { call } = setup([], { maxDocumentChars: 1_000, openPreviewLines: 1 }, { persisted })
+  const request = { action: 'open', session_id: 'target' }
+  for (const action of ['outline', 'find', 'read_range']) {
+    const doc_id = docId(await call(request))
+    persisted.delete('target')
+    const args = { action, doc_id, ...(action === 'find' ? { pattern: 'prior' } : {}) }
+    await assert.rejects(call(args), /not found or not accessible/)
+    await assert.rejects(call({ action: 'outline', doc_id }), /unknown doc_id/)
+    persisted.set('target', same)
+  }
+  const opened = await call(request)
+  const cached = cursorArgs(opened, 'Read more')
+  const nextWindow = cursorArgs(opened, 'More history')
+  persisted.set('target', other)
+  await assert.rejects(call(nextWindow), /not found or not accessible/)
+  await assert.rejects(call(cached), /not found or not accessible/)
+  await assert.rejects(call(cached), /unknown or expired cursor/i)
+  await assert.rejects(call({ action: 'outline', doc_id: docId(opened) }), /unknown doc_id/)
+})
+
+test('open checks the selected cold or live source before attempting to read its events', async () => {
+  const { call, ctx } = setup([])
+  const checked = sessionHeader('target')
+  const foreign = sessionHeader('target', '/workspace/beta')
+  const operations = []
+  ctx.sessionPersistence.stat = async () => ({ header: checked })
+  ctx.sessionPersistence.open = async (id, access) => {
+    operations.push(['open', id, access])
+    return {
+      header: foreign,
+      async read() { operations.push(['read']); return { events: [] } },
+      async close() { operations.push(['close']) },
+    }
+  }
+  const args = { action: 'open', session_id: 'target' }
+  const inaccessible = { message: 'Session "target" is not found or not accessible in this project.' }
+  await assert.rejects(call(args), inaccessible)
+  assert.deepEqual(operations, [['open', 'target', 'read'], ['close']])
+
+  operations.length = 0
+  const live = { header: foreign, async readEvents() { operations.push(['readEvents']); return [] } }
+  ctx.sessionPersistence.stat = async () => {
+    ctx.sessions.get = id => id === 'target' ? live : undefined
+    return { header: checked }
+  }
+  await assert.rejects(call(args), inaccessible)
+  assert.deepEqual(operations, [])
+
+  ctx.sessions.get = () => undefined
+  ctx.sessionPersistence.stat = async () => ({ header: checked })
+  ctx.sessionPersistence.open = async () => {
+    throw Object.assign(new Error('missing from storage'), { name: 'SessionPersistenceNotFoundError' })
+  }
+  await assert.rejects(call(args), inaccessible)
+})

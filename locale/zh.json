@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "会话回读",
+    "description": "通过只读工具 session_recall，让智能体以可搜索、按行寻址的文档读取当前会话和同项目授权历史会话。不带 session_id 的 open 显示原生检查点（及已裁剪证据）；传入 session_id（如 \"current\"）可读取完整历史。可用 outline/find/read_range 浏览和搜索窗口，用 list 按元数据查找同项目会话，并用 group_by: \"turn\" 按原生回合导航。该工具仅在智能体调用时读取当前或同项目会话的本地日志：不额外发起模型请求，不向外部发送数据，不修改也不自动注入历史；停用后 session_recall 不可用。搜索只在选定的单个会话内进行，list 只返回元数据。chat 预设需把 session_recall 加入工具允许列表；standard 预设无需改动。"
+  }
+}

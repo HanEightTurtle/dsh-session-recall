@@ -1,0 +1,34 @@
+{
+  "name": "dsh-session-recall",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Read-only session and checkpoint recall for DeepSeek Harness, with searchable, line-addressed document windows.",
+  "type": "module",
+  "main": "index.js",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/HanEightTurtle/dsh-session-recall.git"
+  },
+  "homepage": "https://github.com/HanEightTurtle/dsh-session-recall#readme",
+  "bugs": "https://github.com/HanEightTurtle/dsh-session-recall/issues",
+  "exports": {
+    ".": "./index.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "scripts": {
+    "check": "node scripts/check-manifest.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22.0.0",
+    "dsh": ">=0.3.0-rc.3 <0.4.0-0"
+  },
+  "license": "MIT"
+}
