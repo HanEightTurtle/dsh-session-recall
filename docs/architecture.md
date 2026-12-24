@@ -8,7 +8,7 @@
 | --- | --- |
 | `index.js` | Reads config, constructs the runtime, registers `session_recall`, clears caches on plugin disposal. |
 | `lib/config.js` | Defaults, strict config validation and `response_length` budget profiles. |
-| `lib/source.js` | Session headers, original project boundary, live/persisted reads, active-step cutoff, and cached list titles. |
+| `lib/source.js` | Validated live/persisted snapshots, active-step cutoff, and session metadata filtering and paging. |
 | `lib/surface.js` | Replays `append`/`replace` and records native summary links and prune predecessors. |
 | `lib/render.js` | Projects message events and native summaries into line-addressable text. |
 | `lib/document.js` | Filters exact source events, locates the first search hit, and builds a bounded window with a source cursor. |
@@ -36,27 +36,31 @@ The removed nodes join `compactShadowed`. A tool-result replacement preceded by 
 
 ## Rendering and windowing
 
-`renderEvent` emits a short header plus text. A known replacement checkpoint references the native summary instead of duplicating it. Reasoning, instructions and boilerplate are omitted by default; historical calls/results for this tool are always omitted. Non-text attachments are placeholders.
+`renderEvent` emits a short header plus text. A known replacement checkpoint references the native summary instead of duplicating it. For rewritten results, tool attribution follows source links and falls back to the call before the oldest linked result, not the rewrite. This keeps historical recall calls and results out even when a call ID is reused. Rendering defaults are in the [document format](../README.md#document-format).
 
 `open(pattern)` seeks the first literal hit across the filtered source before applying the window budget, then opens at the matching event. If needed it starts inside that event to include a deep hit. Hit counts and line coordinates are local to the new document. Subsequent `find` and `read_range` operate on the fixed lines. Event outline and selected-checkpoint previews use those same lines. The unfiltered checkpoint outline is a source index: entries outside the stored window can have a preview and a seq, but no line locator.
 
-The window builder prefers whole events. A later event that does not fit starts the next window; an oversized first event returns an in-event body cursor. Internally, these use an event seq and UTF-16 body offset; document-local reads instead use a line and UTF-16 line offset. The formatter stores these coordinates, filters, and output options server-side. Public callers use only `{ "cursor": "…" }` for the continuation. Cached requests contain no document bodies. A source cursor reopens the authorized source; document-local cursors refer to the same bounded snapshot.
+The window builder prefers whole events. A later event that does not fit starts the next window; an oversized first event returns an in-event body cursor. Clipped lines and checkpoint previews are copied so cached strings do not retain oversized source bodies. Source coordinates use an event seq and UTF-16 body offset; document-local reads use a line and UTF-16 line offset. Cached requests contain no document bodies.
 
-Direct calls accept only arguments used by the selected action. Hidden cursor fields (`seq_from`, `seq_to`, `event_offset`, `char_offset`, and `start` outside `read_range`) are accepted only inside issued cursors; `scope` accepts only `compact` and `group_by` only `turn`.
+History links retain `snapshot_end`, the exclusive log cutoff after removing the invoking step's assistant message and subsequent events. A source continuation reads exactly that prefix before surface replay and turn grouping, without applying the active-step cutoff again. This is separate from the inclusive sequence filters: a later checkpoint inside the prefix may select inputs from an earlier range. Document-local cursors use the same stored lines.
+
+Direct calls accept only arguments used by the selected action. Fields carrying an empty/default value (`""`, `0`, `false`, or an unused `scope: "compact"` or `group_by: "turn"`) are normalized before validation. Document-local actions also ignore valid source selectors (`session_id`, `scope: "compact"`, `checkpoint_seq`) because `doc_id` fixes the document, and a nonempty cursor ignores known companion fields. Other non-default unused fields and unknown fields are rejected. Hidden cursor fields (`seq_from`, `seq_to`, `event_offset`, `char_offset`, `snapshot_end`, `after`, and `start` outside `read_range`) are accepted only inside issued cursors; `scope` accepts only `compact` and `group_by` only `turn`.
 
 ## Turn navigation
 
-The turn fold runs on the same authorized, active-step-bounded event prefix, not a separate whole-log client projection. Native `turn/start` anchors identity; matching `turn/end` determines state. Human steering stays in its native turn. Native compaction summaries and their replacements stay independent of turns, while native prune replacements follow their original result's turn. A turn may therefore have noncontiguous visible evidence.
+The turn fold runs on the same active-step-bounded event prefix, not a separate whole-log client projection. Native `turn/start` anchors identity; matching `turn/end` determines state. Human steering stays in its native turn. Native compaction summaries and their replacements stay independent of turns, while native prune replacements follow their original result's turn. A turn may therefore have noncontiguous visible evidence.
 
 Only turns with a visible event enter the document index. For title and answer excerpts, rendered block spans are intersected with actual visible lines after source filtering, search focus and body cursors. Missing or split renderable turn content is marked partial; the fold does not store raw events or off-window preview text. Both search views share literal line matching. Grouped search counts all matching lines in the window before paging groups, and its suggested reads still point to unmodified document lines.
 
-## Reading and authorization
+## Reading and access
 
 All reads are read-only snapshots:
 
 - Current session: read the live log up to the active step's invoking assistant message, including any earlier overflow compaction. Closed, inherited, or restored steps do not cut the current view.
 - Other sessions: live `ctx.sessions.get(id)` first, else `ctx.sessionPersistence.open(id, 'read')` and a `finally` close. Require contiguous seqs from 0.
 
-Cross-session authorization compares nonempty, immutable `SessionHeader.cwd` values, not file sandbox mode. `open` checks the metadata before opening a stored session and checks the header of the selected live session or read handle before requesting events. Cached read actions check the target again by id. Resolving a cursor dispatches through the same checks; possessing a cursor does not grant access. The plugin uses the same boundary for live and cold sessions.
+Any known session id is readable, regardless of project or permission mode; the plugin does not consult `SessionHeader.cwd` or the sandbox policy. `open` checks the source header id before reading a stored session and checks the header of the selected live session or read handle before requesting events. Cached read actions revalidate the target by id. Resolving a cursor dispatches through the same checks. The plugin uses the same rule for live and cold sessions.
 
-`list` uses persistence metadata plus live sessions, filters by project before looking up titles, and sorts by creation time and id. A cold title can come from the existing `title` projection cache; an unavailable persistence listing is reported rather than treated as an empty corpus. The plugin does not perform cross-session content search.
+`list` merges stored and live metadata, sorting by descending creation time and ascending ID. Its `after` cursor stores just that pair, not a row number. Unfiltered calls fetch titles only for the returned page; a filter also checks titles to count all matches. Cold titles use the `title` projection cache. An unavailable persistence listing is reported rather than treated as an empty corpus.
+
+Unexpected storage failures log the operation, session ID when available, error type and safe code, never raw backend messages. Close failures warn without replacing the read outcome. Cancellation propagates separately from the [public access error](../README.md#access-and-scope).

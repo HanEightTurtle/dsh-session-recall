@@ -2,33 +2,25 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { resolveConfig } from '../lib/config.js'
 import { CursorStore } from '../lib/cursors.js'
-import { SessionRecallRuntime } from '../lib/runtime.js'
-import { createCtx, fakeAgent, FakeSession, sessionHeader, SIGNAL, userEvent } from './helpers.mjs'
+import { cursorArgs, fakeAgent, FakeSession, sessionHeader, setup, SIGNAL, userEvent } from './helpers.mjs'
 
-function readCursor(result) {
-  const link = /^Read more: (\{"cursor":"[^"]+"\})$/m.exec(result)?.[1]
-  assert.ok(link, result)
-  return JSON.parse(link)
-}
+test('cursor requests ignore known extra parameters but stay bound to the caller and agent', async () => {
+  const { session, agent, runtime, call } = setup([userEvent(0, 'first\nsecond\nthird')], { openPreviewLines: 2 })
+  const follow = cursorArgs(await call({ action: 'open', session_id: 'current' }), 'Read more')
 
-test('cursor requests cannot be combined with other parameters or borrowed by another agent', async () => {
-  const session = new FakeSession(sessionHeader('caller'), [userEvent(0, 'first\nsecond\nthird')])
-  const agent = fakeAgent(session)
-  const runtime = new SessionRecallRuntime(createCtx(), resolveConfig({ openPreviewLines: 2 }))
-  const call = args => runtime.execute(agent, args, SIGNAL)
-  const follow = readCursor(await call({ action: 'open', session_id: 'current' }))
-
-  await assert.rejects(call({ ...follow, action: 'read_range' }), /Pass only the cursor/)
-  await assert.rejects(call({ ...follow, end: 9 }), /Pass only the cursor/)
-  await assert.rejects(call({ cursor: '' }), /Pass only the cursor/)
+  assert.match(await call({ ...follow, action: 'read_range', end: 9 }), /^3: second\n4: third$/m)
+  assert.match(await call({ ...follow, limit: 30, response_length: 'long' }), /^3: second\n4: third$/m)
+  await assert.rejects(call({ ...follow, nope: 1 }), /Pass only the cursor/)
+  await assert.rejects(call({ cursor: '' }), /action must be one of/)
   await assert.rejects(call({}), /action must be one of/)
   await assert.rejects(runtime.execute(fakeAgent(session), follow, SIGNAL), /Unknown or expired cursor/)
   assert.match(await call(follow), /^3: second\n4: third$/m)
+  assert.match(await call({ ...follow, doc_id: '', scope: 'compact', limit: 0 }), /^3: second\n4: third$/m)
 
   agent.session = new FakeSession(sessionHeader('different'))
   await assert.rejects(call(follow), /Unknown or expired cursor/)
   agent.session = session
-  const fresh = readCursor(await call({ action: 'open', session_id: 'current' }))
+  const fresh = cursorArgs(await call({ action: 'open', session_id: 'current' }), 'Read more')
   assert.notEqual(fresh.cursor, follow.cursor)
   runtime.clear()
   await assert.rejects(call(fresh), /Unknown or expired cursor/)

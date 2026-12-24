@@ -46,9 +46,7 @@ if (pkg.dsh?.client !== undefined) fail('this host-only plugin must not declare 
 if (existsSync(at('client.js'))) fail('this host-only plugin must not ship client.js')
 
 const exportsMap = pkg.exports || {}
-if (typeof exportsMap !== 'object' || Array.isArray(exportsMap) || Object.keys(exportsMap).length === 0) {
-  fail('package exports must declare at least one subpath')
-}
+if (exportsMap['.'] !== `./${pkg.main}`) fail('package root export must point to ./index.js')
 for (const required of ['./locale/*.json', './icon']) {
   if (typeof exportsMap[required] !== 'string') fail(`package exports must declare ${required}`)
 }
@@ -125,7 +123,7 @@ for (const file of runtimeFiles) {
 const jsFiles = []
 const walk = (dir) => {
   for (const entry of readdirSync(dir, { withFileTypes: true })) {
-    if (entry.name === 'node_modules' || entry.name.startsWith('.')) continue
+    if (entry.name === 'node_modules' || entry.name === 'temp' || entry.name.startsWith('.')) continue
     const full = join(dir, entry.name)
     if (entry.isDirectory()) walk(full)
     else if (entry.isFile() && (entry.name.endsWith('.js') || entry.name.endsWith('.mjs'))) jsFiles.push(full)

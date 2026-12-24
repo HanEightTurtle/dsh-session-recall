@@ -1,36 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolveConfig } from '../lib/config.js'
-import { SessionRecallRuntime } from '../lib/runtime.js'
 import {
-  appendNativeCompaction, assistantEvent, createCtx, fakeAgent, FakeSession, internalCursor, sessionHeader,
-  SIGNAL, toolCallEvent, toolResultEvent, userEvent,
+  appendNativeCompaction, assistantEvent, cursorArgs, docId, FakeSession, internalCursor, sessionHeader, setup,
+  toolCallEvent, toolResultEvent, userEvent,
 } from './helpers.mjs'
-
-function setup(events, config = {}, context = {}) {
-  const caller = new FakeSession(sessionHeader('caller'), events)
-  const ctx = createCtx({ liveSessions: [caller], ...context })
-  const runtime = new SessionRecallRuntime(ctx, resolveConfig(config))
-  const agent = fakeAgent(caller)
-  return { ctx, runtime, agent, call: args => runtime.execute(agent, args, SIGNAL) }
-}
-
-function docId(text) {
-  const match = /\bdoc_id=(s\d+)/.exec(text)
-  assert.ok(match, text)
-  return match[1]
-}
-
-function cursorArgs(text, label) {
-  const marker = `${label}: `
-  const line = text.split('\n').find(line => line.includes(marker))
-  assert.ok(line, text)
-  const payload = line.slice(line.indexOf(marker) + marker.length)
-  const args = JSON.parse(payload)
-  assert.match(args.cursor, /^c.+$/u)
-  assert.equal(payload, JSON.stringify({ cursor: args.cursor }))
-  return args
-}
 
 test('short results keep navigation while details are opt-in', async () => {
   const events = [userEvent(0, 'Migration error\nOriginal detail')]
@@ -190,6 +163,35 @@ test('open search honors the source sequence bound and returns local document co
   const answer = await call(source)
   assert.match(answer, /L2 seq=1: target twice/)
   assert.doesNotMatch(answer, /target once/)
+})
+
+test('public history links retain the original log prefix across appends and compaction', async () => {
+  for (const session_id of ['current', 'live', 'stored']) {
+    const step = { turn: 1, step: 1 }
+    const events = [{ seq: 0, type: 'step/start', data: step }, userEvent(1, `HIT ${'x'.repeat(1600)}`)]
+    if (session_id === 'current') events.push(assistantEvent(2, ['invoking assistant']))
+    const { call } = setup(session_id === 'current' ? events : [], { maxDocumentChars: 1000 }, {
+      liveSessions: [new FakeSession(sessionHeader('live'), events)],
+      persisted: new Map([['stored', { header: sessionHeader('stored'), events }]]),
+    })
+    const open = { action: 'open', session_id }
+    const preview = await call(open)
+    const search = await call({ ...open, pattern: 'HIT' })
+    const local = await call({ action: 'find', doc_id: docId(preview), pattern: 'LATER' })
+    const searches = [cursorArgs(search, 'Continue search'), cursorArgs(local, 'Search selected history (new document)')]
+    if (session_id === 'current') {
+      searches.push(cursorArgs(await call({ action: 'open', pattern: 'LATER' }), 'Search all history'))
+    }
+
+    events.push({ seq: events.length, type: 'step/end', data: step })
+    appendNativeCompaction(events, { startSeq: 1, endSeq: 1, shadowedSeqs: [1] })
+    events.push(userEvent(events.length, 'HIT LATER'))
+    const tail = await call(cursorArgs(preview, 'More history'))
+    assert.match(tail, /\[seq=1 user current\]/)
+    assert.doesNotMatch(tail, /invoking assistant|checkpoint|LATER/)
+    for (const cursor of searches) assert.match(await call(cursor), /No matches in the selected history/)
+    assert.match(await call({ ...open, pattern: 'LATER' }), /HIT LATER/)
+  }
 })
 
 test('a split event resumes at the exact UTF-16 body boundary and retains the upper bound', async () => {
@@ -362,6 +364,33 @@ test('list cursors keep the metadata filter, page size and detail', async () => 
   assert.match(last, /^Full history: call open with .*"session_id":"<id>".*; checkpoints: call open with .*"scope":"compact".*\(replace <id> with a session id from this list\)\.$/m)
 })
 
+test('list resumes after the last sort key and reads only page titles without a filter', async () => {
+  const cachedTitles = new Map([['a', 'match A'], ['b', 'match B'], ['c', 'match C']])
+  const persisted = new Map([...cachedTitles.keys()].map(id => [id, { header: sessionHeader(id), events: [] }]))
+  const { ctx, call } = setup([], {}, { persisted, cachedTitles })
+  const reads = []
+  const get = ctx.sessionProjections.getProjectionsFromCache
+  ctx.sessionProjections.getProjectionsFromCache = header => { reads.push(header.id); return get(header) }
+  const list = { action: 'list', limit: 1 }
+  const first = await call(list)
+  assert.match(first, /1\. a /)
+  assert.deepEqual(reads, ['a'])
+  const newer = sessionHeader('newer')
+  newer.createdAt += 1
+  persisted.set(newer.id, { header: newer, events: [] })
+  assert.match(await call(cursorArgs(first, 'More sessions')), /^\d+\. b /m)
+  assert.deepEqual(reads, ['a', 'b'])
+
+  const filtered = await call({ ...list, pattern: 'match' })
+  cachedTitles.set('a', 'renamed')
+  const second = await call(cursorArgs(filtered, 'More sessions'))
+  assert.match(second, /^\d+\. b /m)
+  persisted.delete('b')
+  const last = await call(cursorArgs(second, 'More sessions'))
+  assert.match(last, /^\d+\. c /m)
+  assert.doesNotMatch(last, /More sessions:/)
+})
+
 test('find returns a directly readable hit on long lines and skips historical recall output', async () => {
   const { call } = setup([
     userEvent(0, `${'x'.repeat(9_500)}needle source`),
@@ -388,9 +417,8 @@ test('find returns a directly readable hit on long lines and skips historical re
   assert.doesNotMatch(text, /session_recall|repeated/)
 })
 
-test('direct and cursor follow-ups revalidate their targets after losing authorization', async () => {
+test('direct and cursor follow-ups revalidate their targets when the target disappears', async () => {
   const same = { header: sessionHeader('target'), events: [userEvent(0, `prior evidence ${'x'.repeat(1_100)}`)] }
-  const other = { ...same, header: sessionHeader('target', '/workspace/beta') }
   const persisted = new Map([['target', same]])
   const { call } = setup([], { maxDocumentChars: 1_000, openPreviewLines: 1 }, { persisted })
   const request = { action: 'open', session_id: 'target' }
@@ -405,17 +433,17 @@ test('direct and cursor follow-ups revalidate their targets after losing authori
   const opened = await call(request)
   const cached = cursorArgs(opened, 'Read more')
   const nextWindow = cursorArgs(opened, 'More history')
-  persisted.set('target', other)
+  persisted.delete('target')
   await assert.rejects(call(nextWindow), /not found or not accessible/)
   await assert.rejects(call(cached), /not found or not accessible/)
   await assert.rejects(call(cached), /unknown or expired cursor/i)
   await assert.rejects(call({ action: 'outline', doc_id: docId(opened) }), /unknown doc_id/)
 })
 
-test('open checks the selected cold or live source before attempting to read its events', async () => {
+test('open checks the selected cold source header before attempting to read its events', async () => {
   const { call, ctx } = setup([])
   const checked = sessionHeader('target')
-  const foreign = sessionHeader('target', '/workspace/beta')
+  const foreign = sessionHeader('wrong-id', '/workspace/beta')
   const operations = []
   ctx.sessionPersistence.stat = async () => ({ header: checked })
   ctx.sessionPersistence.open = async (id, access) => {
@@ -427,20 +455,11 @@ test('open checks the selected cold or live source before attempting to read its
     }
   }
   const args = { action: 'open', session_id: 'target' }
-  const inaccessible = { message: 'Session "target" is not found or not accessible in this project.' }
+  const inaccessible = { message: 'Session "target" is not found or not accessible.' }
   await assert.rejects(call(args), inaccessible)
   assert.deepEqual(operations, [['open', 'target', 'read'], ['close']])
 
   operations.length = 0
-  const live = { header: foreign, async readEvents() { operations.push(['readEvents']); return [] } }
-  ctx.sessionPersistence.stat = async () => {
-    ctx.sessions.get = id => id === 'target' ? live : undefined
-    return { header: checked }
-  }
-  await assert.rejects(call(args), inaccessible)
-  assert.deepEqual(operations, [])
-
-  ctx.sessions.get = () => undefined
   ctx.sessionPersistence.stat = async () => ({ header: checked })
   ctx.sessionPersistence.open = async () => {
     throw Object.assign(new Error('missing from storage'), { name: 'SessionPersistenceNotFoundError' })

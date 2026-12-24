@@ -4,10 +4,13 @@ import {
   appendNativeCompaction,
   assistantEvent,
   createCtx,
+  cursorArgs,
+  docId as docIdOf,
   fakeAgent,
   FakeSession,
   internalCursor,
   sessionHeader,
+  setup as setupSession,
   SIGNAL,
   toolCallEvent,
   toolResultEvent,
@@ -16,7 +19,7 @@ import {
 import { resolveConfig } from '../lib/config.js'
 import { SessionRecallRuntime } from '../lib/runtime.js'
 
-function compactFixture(cwd = '/workspace/alpha') {
+function setup(config = {}, context) {
   const events = [
     userEvent(0, 'question one'),
     assistantEvent(1, ['answer one']),
@@ -31,35 +34,7 @@ function compactFixture(cwd = '/workspace/alpha') {
     summaryText: 'checkpoint summary',
   })
   events.push(userEvent(events.length, 'after compact question'))
-  return { events, header: sessionHeader('session-current', cwd) }
-}
-
-function setup(runtimeConfig = {}, ctxOptions = {}) {
-  const fixture = compactFixture(ctxOptions.callerCwd)
-  const caller = new FakeSession(fixture.header, fixture.events)
-  const ctx = createCtx({ liveSessions: [caller], ...ctxOptions })
-  const runtime = new SessionRecallRuntime(ctx, resolveConfig({
-    openPreviewLines: 50,
-    openPreviewChars: 5000,
-    ...runtimeConfig,
-  }))
-  return { ctx, runtime, caller, agent: fakeAgent(caller), events: fixture.events }
-}
-
-function docIdOf(text) {
-  const match = /\bdoc_id=(s\d+)/.exec(text)
-  assert.ok(match, `missing doc_id in:\n${text}`)
-  return match[1]
-}
-
-function cursorArgs(text, label) {
-  const prefix = `${label}: `
-  const line = text.split('\n').find(line => line.startsWith(prefix)
-    || line.startsWith(`Search is limited to this window. ${prefix}`))
-  assert.ok(line, `missing ${label} cursor in:\n${text}`)
-  const json = line.slice(line.indexOf(prefix) + prefix.length)
-  assert.match(json, /^\{"cursor":"c[^"]+"\}$/)
-  return JSON.parse(json)
+  return setupSession(events, { openPreviewLines: 50, openPreviewChars: 5000, ...config }, context)
 }
 
 test('default compact open and outline index checkpoints instead of dumping text', async () => {
@@ -89,10 +64,7 @@ test('open and outline limit checkpoint pages, with the same summary templates',
   const newer = appendNativeCompaction(events, {
     startSeq: nextSeq, endSeq: nextSeq, shadowedSeqs: [nextSeq], summaryText: 'newer checkpoint',
   })
-  const caller = new FakeSession(sessionHeader('session-current'), events)
-  const runtime = new SessionRecallRuntime(createCtx({ liveSessions: [caller] }), resolveConfig())
-  const agent = fakeAgent(caller)
-  const call = args => runtime.execute(agent, args, SIGNAL)
+  const { call } = setupSession(events)
   const args = { limit: 1, response_length: 'medium' }
   const open = await call({ action: 'open', ...args })
   const outline = await call({ action: 'outline', doc_id: docIdOf(open), ...args })
@@ -140,6 +112,42 @@ test('open rejects the removed scope all value', async () => {
   )
 })
 
+test('empty/default fields, document-local source selectors and cursor companions are ignored', async () => {
+  const { runtime, agent } = setup({ maxRangeLines: 1 })
+  const call = args => runtime.execute(agent, args, SIGNAL)
+  const defaults = {
+    cursor: '', doc_id: '', session_id: '', scope: 'compact', checkpoint_seq: 0, pattern: '',
+    case_sensitive: false, group_by: 'turn', limit: 0, start: 0, end: 0, response_length: 'short',
+  }
+
+  const opened = await call({ ...defaults, action: 'open' })
+  assert.match(opened, /Checkpoints \(1, newest first\)/)
+  assert.doesNotMatch(opened, /No native checkpoint/)
+
+  const filtered = await call({ ...defaults, action: 'open', session_id: 'current', pattern: 'question' })
+  assert.match(filtered, /question one/)
+  const id = docIdOf(filtered)
+  assert.match(await call({ ...defaults, action: 'find', doc_id: id, pattern: 'question' }), /question one/)
+  assert.match(await call({ ...defaults, action: 'outline', doc_id: id, group_by: 'turn' }), /Turn outline|No native turns/)
+  const range = await call({ ...defaults, action: 'read_range', doc_id: id })
+  assert.match(range, /^Read doc_id=/m)
+  assert.match(await call({ ...defaults, action: 'list' }), /Sessions \(all projects;/)
+  assert.match(await call({ ...defaults, action: 'find', doc_id: id, pattern: 'question', session_id: 'current' }), /question one/)
+  assert.match(await call({ ...defaults, action: 'outline', doc_id: id, session_id: 'current' }), /Turn outline|No native turns|Outline|Checkpoints/)
+  assert.match(await call({ ...defaults, action: 'read_range', doc_id: id, session_id: 'current' }), /^Read doc_id=/m)
+
+  const cursor = cursorArgs(range, 'Read more')
+  assert.match(await call({ ...defaults, ...cursor }), /^Read doc_id=/m)
+  assert.match(await call({ ...cursor, action: 'read_range', limit: 30, response_length: 'long' }), /^Read doc_id=/m)
+
+  await assert.rejects(call({ cursor: '' }), /action must be one of/)
+  await assert.rejects(call({ ...cursor, nope: 1 }), /Pass only the cursor/)
+  await assert.rejects(call({ action: 'find', doc_id: id, pattern: '' }), /find requires a non-empty pattern/)
+  await assert.rejects(call({ action: 'open', session_id: 'current', start: 1 }), /only for read_range/)
+  await assert.rejects(call({ action: 'open', doc_id: 's1' }), /not used by action/)
+  await assert.rejects(call({ action: 'list', scope: 'all' }), /not used by action/)
+})
+
 test('open with pattern searches instead of previewing, and its hit cursor stays in the same window', async () => {
   const { runtime, agent } = setup()
   const text = await runtime.execute(agent, {
@@ -158,9 +166,7 @@ test('open with pattern searches instead of previewing, and its hit cursor stays
 })
 
 test('current session excludes invoking messages only while their step is open', async () => {
-  const {
-    runtime, agent, events, caller,
-  } = setup()
+  const { runtime, agent, session: { events } } = setup()
   const cutoff = events.length
   events.push(
     { seq: cutoff, time: 1, type: 'step/start', data: { turn: 2, step: 1 } },
@@ -197,52 +203,33 @@ test('current compact recall sees native compaction performed inside the invokin
     { seq: initial.length, time: 1, type: 'request/header', data: { header: {} } },
     assistantEvent(initial.length + 1, ['I will recall the compacted detail']),
   )
-  const caller = new FakeSession(sessionHeader('session-current'), initial)
-  const ctx = createCtx({
-    liveSessions: [caller],
-    mode: 'danger-full-access',
-    stepBoundary: 2,
-  })
-  const runtime = new SessionRecallRuntime(ctx, resolveConfig({ openPreviewLines: 50, openPreviewChars: 5000 }))
-  const text = await runtime.execute(fakeAgent(caller), { action: 'open', checkpoint_seq: 4, response_length: 'long' }, SIGNAL)
+  const { call } = setupSession(initial)
+  const text = await call({ action: 'open', checkpoint_seq: 4, response_length: 'long' })
   assert.match(text, /old question/)
   assert.match(text, /old answer/)
   assert.doesNotMatch(text, /I will recall the compacted detail/)
 })
 
-test('cross-session permission follows original project independently of sandbox mode', async () => {
+test('any known session is readable across projects', async () => {
   const targetEvents = [userEvent(0, 'target secret'), assistantEvent(1, ['target reply'])]
   const targetHeader = sessionHeader('session-target', '/workspace/beta')
   const passedHeader = sessionHeader('session-passed', '/workspace/alpha')
-  const caller = new FakeSession(sessionHeader('session-current', '/workspace/alpha'), compactFixture().events)
   const persisted = new Map([
     ['session-target', { header: targetHeader, events: targetEvents }],
   ])
-  const ctx = createCtx({
-    liveSessions: [caller],
-    persisted,
-    mode: 'workspace-write',
-    titles: new Map([['session-target', 'target title']]),
-  })
-  const runtime = new SessionRecallRuntime(ctx, resolveConfig())
-  const agent = fakeAgent(caller)
-  await assert.rejects(
-    runtime.execute(agent, { action: 'open', session_id: 'session-target' }, SIGNAL),
-    /not found or not accessible/,
-  )
-  ctx.sandboxPolicy.resolve = () => ({ mode: 'danger-full-access', workspaceRoot: '/workspace/alpha' })
-  await assert.rejects(
-    runtime.execute(agent, { action: 'open', session_id: 'session-target' }, SIGNAL),
-    /not found or not accessible/,
-  )
-  ctx.sandboxPolicy.resolve = () => ({ mode: 'read-only', workspaceRoot: '/workspace/alpha' })
+  const { runtime, agent } = setupSession([], {}, { persisted })
+  const fullAccess = await runtime.execute(agent, {
+    action: 'open', session_id: 'session-target', response_length: 'long',
+  }, SIGNAL)
+  assert.match(fullAccess, /target secret/)
+  const targetDoc = docIdOf(fullAccess)
+  assert.match(await runtime.execute(agent, { action: 'outline', doc_id: targetDoc }, SIGNAL), /Outline/)
+
   persisted.set('session-passed', { header: passedHeader, events: [userEvent(0, 'same workspace')] })
   const same = await runtime.execute(agent, {
     action: 'open', session_id: 'session-passed', response_length: 'long',
   }, SIGNAL)
   assert.match(same, /same workspace/)
-  // Missing sessions and unauthorized sessions share one failure message.
-  ctx.sandboxPolicy.resolve = () => ({ mode: 'danger-full-access', workspaceRoot: '/workspace/alpha' })
   await assert.rejects(
     runtime.execute(agent, { action: 'open', session_id: 'missing-session' }, SIGNAL),
     /not found or not accessible/,
@@ -250,12 +237,12 @@ test('cross-session permission follows original project independently of sandbox
 })
 
 test('other sessions prefer live snapshots and close persisted read handles', async () => {
-  const caller = new FakeSession(sessionHeader('session-current'), compactFixture().events)
+  const caller = new FakeSession(sessionHeader('session-current'))
   const targetEvents = [userEvent(0, 'fallback content')]
   const targetHeader = sessionHeader('session-target', '/workspace/alpha')
   const liveTarget = new FakeSession(targetHeader, targetEvents)
 
-  const ctxLive = createCtx({ liveSessions: [caller, liveTarget], mode: 'danger-full-access' })
+  const ctxLive = createCtx({ liveSessions: [caller, liveTarget] })
   const runtimeLive = new SessionRecallRuntime(ctxLive, resolveConfig())
   const liveText = await runtimeLive.execute(fakeAgent(caller), {
     action: 'open', session_id: 'session-target', response_length: 'long',
@@ -263,7 +250,7 @@ test('other sessions prefer live snapshots and close persisted read handles', as
   assert.match(liveText, /fallback content/)
 
   const persisted = new Map([['session-target', { header: targetHeader, events: targetEvents }]])
-  const ctxPersistence = createCtx({ liveSessions: [caller], persisted, mode: 'danger-full-access' })
+  const ctxPersistence = createCtx({ liveSessions: [caller], persisted })
   let closed = false
   const originalOpen = ctxPersistence.sessionPersistence.open
   ctxPersistence.sessionPersistence.open = async (...args) => {
@@ -396,19 +383,15 @@ test('both find modes suggest a new document search in the original source selec
   }
 
   const protectedSearch = cursorArgs(await call({ action: 'find', doc_id, ...search }), selectionLabel)
-  persisted.get('prior').header = sessionHeader('prior', '/workspace/beta')
+  persisted.delete('prior')
   await assert.rejects(call(protectedSearch), /not found or not accessible/)
 })
 
 test('read_range resumes split lines without splitting emoji or dropping its inclusive end', async () => {
   const longText = `${'a'.repeat(40)}😀${'b'.repeat(80)}`
   const events = [userEvent(0, 'short'), userEvent(1, `${longText}\ninclusive end\noutside requested range`)]
-  const caller = new FakeSession(sessionHeader('session-current'), events)
-  const ctx = createCtx({ liveSessions: [caller] })
-  const agent = fakeAgent(caller)
+  const { call, ctx, agent } = setupSession(events, { maxRangeChars: 45 })
   const openArgs = { action: 'open', session_id: 'current', response_length: 'long' }
-  const narrowRuntime = new SessionRecallRuntime(ctx, resolveConfig({ maxRangeChars: 45 }))
-  const call = args => narrowRuntime.execute(agent, args, SIGNAL)
   const doc_id = docIdOf(await call(openArgs))
   const first = await call({ action: 'read_range', doc_id, start: 4, end: 5, response_length: 'medium' })
   assert.match(first, /^4: a{40}…$/m)
@@ -453,12 +436,13 @@ test('seq filters, empty compact history and seq window continuation', async () 
 
   const noCompactEvents = [userEvent(0, 'plain'), assistantEvent(1, ['reply'])]
   const caller2 = new FakeSession(sessionHeader('session-plain'), noCompactEvents)
-  const ctx2 = createCtx({ liveSessions: [caller2], mode: 'danger-full-access', stepBoundary: 2 })
+  const ctx2 = createCtx({ liveSessions: [caller2] })
   const runtime2 = new SessionRecallRuntime(ctx2, resolveConfig())
   const none = await runtime2.execute(fakeAgent(caller2), { action: 'open' }, SIGNAL)
   assert.match(none, /No native checkpoints or pruned events/)
   assert.match(none, /Call open with .*"session_id":"current"/)
   assert.doesNotMatch(none, /"scope":"all"/)
+  assert.doesNotMatch(none, /session:\/\//)
 
   const manyEvents = Array.from({ length: 6 }, (_, seq) => userEvent(seq, `event ${seq}`))
   const caller3 = new FakeSession(sessionHeader('session-window'), manyEvents)
@@ -506,8 +490,16 @@ test('document eviction and TTL invalidate both ids and same-document cursors', 
   )
 })
 
-test('list finds titles from live sessions and the authorized cold title cache', async () => {
-  const current = new FakeSession(sessionHeader('session-current', '/workspace/alpha', { createdAt: 4_000 }), compactFixture().events)
+test('a session URL is not accepted as a doc_id', async () => {
+  const { runtime, agent } = setup()
+  await assert.rejects(
+    runtime.execute(agent, { action: 'outline', doc_id: 'session://current/compact' }, SIGNAL),
+    /is a session URL, not a document id.*returned doc_id/,
+  )
+})
+
+test('list finds titles from live sessions and the cached cold title cache', async () => {
+  const current = new FakeSession(sessionHeader('session-current', '/workspace/alpha', { createdAt: 4_000 }))
   const sameLive = new FakeSession(sessionHeader('session-live-same', '/workspace/alpha', { createdAt: 2_000 }), [userEvent(0, 'same')])
   const other = {
     header: sessionHeader('session-persisted-beta', '/workspace/beta', { createdAt: 3_000 }),
@@ -526,7 +518,6 @@ test('list finds titles from live sessions and the authorized cold title cache',
   const ctx = createCtx({
     liveSessions: [current, sameLive],
     persisted,
-    mode: 'workspace-write',
     titles: new Map([
       ['session-current', 'Current title'],
       ['session-live-same', 'Same live title'],
@@ -540,17 +531,19 @@ test('list finds titles from live sessions and the authorized cold title cache',
   const runtime = new SessionRecallRuntime(ctx, resolveConfig({ maxListSessions: 2 }))
   const agent = fakeAgent(current)
   const page = await runtime.execute(agent, { action: 'list' }, SIGNAL)
-  assert.match(page, /project \/workspace\/alpha/)
+  assert.match(page, /all projects/)
   assert.match(page, /1\. session-current/)
   assert.match(page, /title="Current title"/)
   assert.match(page, /\(current\)/)
-  assert.match(page, /2\. session-live-same/)
-  assert.match(page, /title="Same live title"/)
-  assert.doesNotMatch(page, /session-persisted-beta|session-persisted-same/)
+  assert.match(page, /2\. session-persisted-beta/)
+  assert.match(page, /session-persisted-beta.*title="Other project"/)
+  assert.doesNotMatch(page, /session-live-same|session-persisted-same/)
   const next = await runtime.execute(agent, cursorArgs(page, 'More sessions'), SIGNAL)
-  assert.match(next, /3\. session-persisted-same/)
+  assert.match(next, /3\. session-live-same/)
+  assert.match(next, /title="Same live title"/)
+  assert.match(next, /4\. session-persisted-same/)
   assert.match(next, /title="Prior review"/)
-  assert.doesNotMatch(next, /session-persisted-beta|More sessions:/)
+  assert.doesNotMatch(next, /More sessions:/)
   assert.match(next, /Full history: call open with .*"session_id":"<id>".*; checkpoints: call open with .*"scope":"compact".*\(replace <id> with a session id from this list\)\.$/)
   const filtered = await runtime.execute(agent, { action: 'list', pattern: 'same' }, SIGNAL)
   assert.match(filtered, /session-live-same/)
@@ -562,11 +555,16 @@ test('list finds titles from live sessions and the authorized cold title cache',
   assert.match(cold, /session-persisted-same.*title="Prior review"/)
   const coldOpen = await runtime.execute(agent, { action: 'open', session_id: 'session-persisted-same' }, SIGNAL)
   assert.match(coldOpen, /title="Prior review"/)
+})
 
-  ctx.sandboxPolicy.resolve = () => ({ mode: 'danger-full-access', workspaceRoot: '/workspace/alpha' })
-  const all = await runtime.execute(agent, { action: 'list' }, SIGNAL)
-  assert.match(all, /project \/workspace\/alpha/)
-  assert.doesNotMatch(all, /session-persisted-beta|Other project/)
+test('list warns when the persisted session list is unavailable', async () => {
+  const caller = new FakeSession(sessionHeader('session-live'), [])
+  const ctx = createCtx({ liveSessions: [caller] })
+  ctx.sessionPersistence.list = async () => { throw new Error('listing failed') }
+  const runtime = new SessionRecallRuntime(ctx, resolveConfig())
+  const page = await runtime.execute(fakeAgent(caller), { action: 'list' }, SIGNAL)
+  assert.match(page, /Persisted session list unavailable; showing live sessions only\./)
+  assert.match(page, /1\. session-live/)
 })
 
 test('list and transcript searches share literal Unicode folding and preserve spaces', async () => {
@@ -628,6 +626,16 @@ test('non-read line starts, read limits, and the retired close action are reject
   await assert.rejects(call({ action: 'read_range', doc_id, limit: 1 }), /\blimit\b/)
   await assert.rejects(call({ action: 'close', doc_id }), /action must be one of/)
   await assert.rejects(call({ action: 'nope' }), /action must be one of/)
+})
+
+test('minimum range budget fits the widest numbered line and an emoji before truncation', async () => {
+  assert.throws(() => resolveConfig({ maxDocumentLines: 10, maxRangeChars: 6 }), /maxRangeChars must be at least 7/)
+  assert.equal(resolveConfig({ maxDocumentLines: 9, maxRangeChars: 6 }).maxRangeChars, 6)
+  const { call } = setupSession([userEvent(0, 'x\n'.repeat(8) + '😀ab')], { maxDocumentLines: 10, maxRangeChars: 7 })
+  const doc_id = docIdOf(await call({ action: 'open', session_id: 'current' }))
+  const first = await call({ action: 'read_range', doc_id, start: 10, end: 10 })
+  assert.match(first, /^10: 😀…$/m)
+  assert.match(await call(cursorArgs(first, 'Read more')), /^10: ab$/m)
 })
 
 test('invalid config fails loud', () => {

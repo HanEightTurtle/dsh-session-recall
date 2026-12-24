@@ -1,12 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  canReadOtherSession,
-  listAuthorizedSessions,
+  listSessions,
   loadCurrentSnapshot,
   loadSessionSnapshot,
   readSessionHeader,
-  sessionWorkspace,
 } from '../lib/source.js'
 import {
   SIGNAL,
@@ -19,18 +17,21 @@ import {
   userEvent,
 } from './helpers.mjs'
 
-test('cross-session recall requires an exact, nonempty header cwd match', () => {
+test('any known session id is readable across projects and permission modes', async () => {
   const caller = new FakeSession(sessionHeader('caller', '/workspace/alpha'))
-  assert.equal(sessionWorkspace(caller), '/workspace/alpha')
-  assert.equal(canReadOtherSession(caller, sessionHeader('peer', '/workspace/alpha')), true)
-  for (const cwd of ['', null, '/workspace/alpha/', '/workspace/alpha/child', '/workspace/Alpha']) {
-    assert.equal(canReadOtherSession(caller, sessionHeader('peer', cwd)), false)
-  }
-  for (const cwd of ['', undefined, null, 123]) {
-    const session = new FakeSession(sessionHeader('legacy', '/ignored', { cwd }))
-    assert.equal(sessionWorkspace(session), null)
-    assert.equal(canReadOtherSession(session, session.header), false)
-  }
+  const targetHeader = sessionHeader('target', '/workspace/beta')
+  const targetEvents = [userEvent(0, 'other project evidence')]
+  const persisted = new Map([['target', { header: targetHeader, events: targetEvents }]])
+  const ctx = createCtx({ liveSessions: [caller], persisted })
+  const snapshot = await loadSessionSnapshot(ctx, 'target', SIGNAL)
+  assert.equal(snapshot.header, targetHeader)
+  assert.deepEqual(snapshot.events, targetEvents)
+
+  const mismatched = createCtx({
+    liveSessions: [caller],
+    persisted: new Map([['target', { header: sessionHeader('other-id'), events: targetEvents }]]),
+  })
+  await assert.rejects(loadSessionSnapshot(mismatched, 'target', SIGNAL), /not found or not accessible/)
 })
 
 test('current snapshot retains in-step compaction but excludes the invoking assistant and tools', async () => {
@@ -114,15 +115,14 @@ test('cold header lookup uses stat, and snapshot returns its actual read-handle 
   }
   const live = await readSessionHeader(ctx, caller.id, SIGNAL)
   assert.equal(live.session, caller)
-  assert.equal((await loadSessionSnapshot(ctx, caller, caller.id, SIGNAL)).session, caller)
+  assert.equal((await loadSessionSnapshot(ctx, caller.id, SIGNAL)).session, caller)
   assert.deepEqual(calls, [])
 
   const info = await readSessionHeader(ctx, 'target', SIGNAL)
   assert.equal(info.header, checkedHeader)
   assert.equal(info.eventCount, 1)
-  assert.equal(canReadOtherSession(caller, info.header), true)
   assert.deepEqual(calls, [['stat', 'target', SIGNAL]])
-  const snapshot = await loadSessionSnapshot(ctx, caller, 'target', SIGNAL)
+  const snapshot = await loadSessionSnapshot(ctx, 'target', SIGNAL)
   assert.equal(snapshot.header, readHeader)
   assert.equal(snapshot.session, null)
   assert.equal(snapshot.events, events)
@@ -146,11 +146,11 @@ test('cancelled cold snapshots close the read handle without returning events', 
     },
   }
   const caller = new FakeSession(sessionHeader('caller'))
-  await assert.rejects(loadSessionSnapshot({ sessionPersistence: persistence }, caller, 'cold', controller.signal), error => error === reason)
+  await assert.rejects(loadSessionSnapshot({ sessionPersistence: persistence }, 'cold', controller.signal), error => error === reason)
   assert.equal(closed, true)
 })
 
-test('list filters by original workspace before reading live or cached titles', async () => {
+test('list includes every live or persisted session before reading titles', async () => {
   const caller = new FakeSession(sessionHeader('caller'))
   const live = new FakeSession(sessionHeader('same-live', '/workspace/alpha', { createdAt: 2 }))
   const denied = new FakeSession(sessionHeader('other-live', '/workspace/beta', { createdAt: 8 }))
@@ -173,21 +173,29 @@ test('list filters by original workspace before reading live or cached titles', 
     },
   }
   const unexpected = []
-  ctx.workingDirectory.get = () => { unexpected.push('cwd'); return '/workspace/beta' }
-  ctx.sandboxPolicy.resolve = () => { unexpected.push('policy'); return { mode: 'danger-full-access' } }
   ctx.sessionPersistence.open = () => { unexpected.push('open'); throw new Error('unexpected open') }
-  ctx.sessionQuery.readSession = () => { unexpected.push('query'); throw new Error('unexpected query') }
 
-  const result = await listAuthorizedSessions(ctx, caller, SIGNAL)
+  const result = await listSessions(ctx, caller, SIGNAL)
   assert.equal(result.persistedUnavailable, false)
   assert.deepEqual(result.records.map(record => [record.header.id, record.title]), [
-    ['caller', 'live caller'], ['cold-hit', 'cached title'], ['same-live', 'live same-live'], ['cold-miss', undefined],
+    ['caller', 'live caller'],
+    ['other-cold', undefined],
+    ['other-live', 'live other-live'],
+    ['cold-hit', 'cached title'],
+    ['same-live', 'live same-live'],
+    ['cold-miss', undefined],
   ])
   assert.deepEqual(titleReads, [
-    ['live', 'caller'], ['cache', 'cold-hit', ['title']], ['live', 'same-live'], ['cache', 'cold-miss', ['title']],
+    ['live', 'caller'],
+    ['cache', 'other-cold', ['title']],
+    ['live', 'other-live'],
+    ['cache', 'cold-hit', ['title']],
+    ['live', 'same-live'],
+    ['cache', 'cold-miss', ['title']],
   ])
-  assert.equal(result.records[2].persisted, true)
-  assert.equal(result.records[2].sizeBytes, 5)
+  const sameRecord = result.records.find(record => record.header.id === 'same-live')
+  assert.equal(sameRecord.persisted, true)
+  assert.equal(sameRecord.sizeBytes, 5)
   assert.deepEqual(unexpected, [])
 })
 
@@ -195,12 +203,12 @@ test('list keeps a caller without a workspace and distinguishes unavailable pers
   const caller = new FakeSession(sessionHeader('caller', ''))
   const other = new FakeSession(sessionHeader('other', ''))
   const ctx = createCtx({ liveSessions: [other] })
-  const empty = await listAuthorizedSessions(ctx, caller, SIGNAL)
+  const empty = await listSessions(ctx, caller, SIGNAL)
   assert.equal(empty.persistedUnavailable, false)
   ctx.sessionPersistence.list = async () => { throw new Error('listing failed') }
-  const unavailable = await listAuthorizedSessions(ctx, caller, SIGNAL)
+  const unavailable = await listSessions(ctx, caller, SIGNAL)
   assert.equal(unavailable.persistedUnavailable, true)
-  assert.deepEqual(unavailable.records.map(record => record.session), [caller])
+  assert.deepEqual(unavailable.records.map(record => record.session), [caller, other])
 
   const controller = new AbortController()
   const reason = new Error('cancelled')
@@ -209,5 +217,67 @@ test('list keeps a caller without a workspace and distinguishes unavailable pers
     controller.abort(reason)
     return []
   }
-  await assert.rejects(listAuthorizedSessions(ctx, caller, controller.signal), error => error === reason)
+  await assert.rejects(listSessions(ctx, caller, controller.signal), error => error === reason)
+})
+
+test('non-contiguous live and stored session logs are rejected', async () => {
+  const broken = [userEvent(0, 'first'), { ...userEvent(1, 'gap'), seq: 2 }]
+  const live = new FakeSession(sessionHeader('live'), broken)
+  const persisted = new Map([['broken', { header: sessionHeader('broken'), events: broken }]])
+  const ctx = createCtx({ liveSessions: [live], persisted })
+  const warnings = []
+  ctx.logger = { warn(message) { warnings.push(message) } }
+  await assert.rejects(loadCurrentSnapshot(live, SIGNAL, ctx), /session log is unreadable/)
+  for (const id of ['broken', 'live']) {
+    await assert.rejects(loadSessionSnapshot(ctx, id, SIGNAL), { message: `Session "${id}" is not found or not accessible.` })
+  }
+  assert.equal(warnings.length, 3)
+  assert.match(warnings[0], /read current log failed for session "live": Error \(SESSION_LOG_GAP\)/)
+  assert.match(warnings[1], /cold validate failed for session "broken": Error \(SESSION_LOG_GAP\)/)
+  assert.match(warnings[2], /live validate failed for session "live": Error \(SESSION_LOG_GAP\)/)
+})
+
+test('a history cutoff longer than the log is rejected and logged with a safe code', async () => {
+  const events = [userEvent(0, 'only event')]
+  const live = new FakeSession(sessionHeader('live'), events)
+  const persisted = new Map([['stored', { header: sessionHeader('stored'), events }]])
+  const ctx = createCtx({ liveSessions: [live], persisted })
+  const warnings = []
+  ctx.logger = { warn(message) { warnings.push(message) } }
+  await assert.rejects(loadCurrentSnapshot(live, SIGNAL, ctx, 2), /session log is unreadable/)
+  await assert.rejects(loadSessionSnapshot(ctx, 'stored', SIGNAL, 2), { message: 'Session "stored" is not found or not accessible.' })
+  assert.equal(warnings.length, 2)
+  assert.match(warnings[0], /read current log failed for session "live": Error \(SESSION_LOG_SHORT\)/)
+  assert.match(warnings[1], /cold validate failed for session "stored": Error \(SESSION_LOG_SHORT\)/)
+})
+
+test('storage warnings omit raw errors and close failures never replace a read outcome', async () => {
+  const warnings = []
+  let failRead = true
+  const ctx = {
+    sessions: { get: () => undefined },
+    sessionPersistence: {
+      async stat() { throw Object.assign(new Error('private detail'), { code: 'EIO' }) },
+      async open() {
+        return {
+          header: sessionHeader('cold'),
+          async read() {
+            if (failRead) throw Object.assign(new Error('private record'), { code: 'private code', name: 'private name' })
+            return { events: [] }
+          },
+          async close() { throw new TypeError('private close detail') },
+        }
+      },
+    },
+    logger: { warn(message) { warnings.push(message) } },
+  }
+  assert.equal(await readSessionHeader(ctx, 'cold', SIGNAL), null)
+  await assert.rejects(loadSessionSnapshot(ctx, 'cold', SIGNAL), { message: 'Session "cold" is not found or not accessible.' })
+  failRead = false
+  assert.deepEqual((await loadSessionSnapshot(ctx, 'cold', SIGNAL)).events, [])
+  assert.equal(warnings.length, 4)
+  assert.match(warnings[0], /stat failed for session "cold": Error.*EIO/)
+  assert.match(warnings[1], /cold read failed for session "cold": Error/)
+  for (const log of warnings.slice(2)) assert.match(log, /cold close failed for session "cold": TypeError/)
+  assert.doesNotMatch(warnings.join('\n'), /private/)
 })

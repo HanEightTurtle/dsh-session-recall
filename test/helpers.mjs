@@ -1,5 +1,33 @@
 /** Shared synthetic session logs and context stubs for offline tests. */
 
+import assert from 'node:assert/strict'
+import { resolveConfig } from '../lib/config.js'
+import { SessionRecallRuntime } from '../lib/runtime.js'
+
+export function setup(events, config = {}, context = {}) {
+  const session = new FakeSession(sessionHeader('caller'), events)
+  const ctx = createCtx({ liveSessions: [session], ...context })
+  const runtime = new SessionRecallRuntime(ctx, resolveConfig(config))
+  const agent = fakeAgent(session)
+  return { ctx, session, runtime, agent, call: args => runtime.execute(agent, args, SIGNAL) }
+}
+
+export function docId(result) {
+  const id = /^(?:Read )?doc_id=(s\d+)\b/m.exec(result)?.[1]
+  assert.ok(id, `missing doc_id in:\n${result}`)
+  return id
+}
+
+export function cursorArgs(result, label) {
+  const prefix = `${label}: `
+  const json = label === undefined
+    ? /^  (?:Prompt|Answer) L\d+ seq=\d+ \((\{[^}]+\})\):/m.exec(result)?.[1]
+    : result.split('\n').find(line => line.trimStart().startsWith(prefix) || line.includes(`. ${prefix}`))
+      ?.split(prefix).at(-1)
+  assert.match(json ?? '', /^\{"cursor":"c[\w-]+"\}$/, `missing ${label ?? 'preview'} cursor in:\n${result}`)
+  return JSON.parse(json)
+}
+
 export function sessionHeader(id, cwd = '/workspace/alpha', extra = {}) {
   return {
     version: 4,
@@ -29,13 +57,10 @@ export class FakeSession {
 }
 
 export function createCtx({
-  mode = 'danger-full-access',
   liveSessions = [],
   persisted = new Map(),
   titles = new Map(),
   cachedTitles = new Map(),
-  stepBoundary = null,
-  workingDirectoryCwd = undefined,
 } = {}) {
   const liveById = new Map(liveSessions.map(session => [session.id, session]))
   const ctx = {
@@ -82,25 +107,6 @@ export function createCtx({
         }
       },
     },
-    sessionQuery: {
-      async readSession(id) {
-        const entry = persisted.get(id)
-        if (!entry) throw new Error('not found')
-        return { session: entry.header, events: entry.events }
-      },
-    },
-    sandboxPolicy: {
-      resolve({ session }) {
-        const resolvedMode = typeof mode === 'function' ? mode(session) : mode
-        return {
-          mode: resolvedMode,
-          workspaceRoot: workingDirectoryCwd ?? session?.header?.cwd ?? '/workspace/alpha',
-        }
-      },
-    },
-    workingDirectory: {
-      get(session) { return workingDirectoryCwd ?? session?.header?.cwd },
-    },
     sessionTitle: {
       get(session) {
         const title = titles.get(session?.id)
@@ -111,11 +117,6 @@ export function createCtx({
       getProjectionsFromCache(header) {
         const title = cachedTitles.get(header.id)
         return title === undefined ? undefined : { values: { title } }
-      },
-    },
-    agents: {
-      turnBoundaryOf() {
-        return { lastStepStartSeq: stepBoundary }
       },
     },
   }

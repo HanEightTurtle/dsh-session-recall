@@ -20,13 +20,13 @@ To include messages that have not been compacted, pass `"session_id":"current"` 
 
 Without a keyword, use `open` to see this session's checkpoints. To locate a different session, use `list` (metadata only), then pass its `session_id` to `open`. Use `find` or `outline` when you need to search or browse an open window again. Documents are reclaimed automatically.
 
-Omit unused fields. When following a cursor, send the returned `{"cursor":"…"}` alone, without `action` or other fields. To start a new `read_range`, `find`, or `outline`, pass `doc_id`, not the source session or checkpoint arguments. Each action accepts only its own arguments; unknown or unused fields are rejected, and source sequence bounds are internal to returned cursors.
+Omit unused fields. Some models echo every schema property with an empty/default value (`""`, `0`, `false`, or an unused `scope: "compact"` or `group_by: "turn"`); those values are ignored. Document-local actions (`outline`, `find`, `read_range`) are bound by `doc_id`, so echoed valid source selectors (`session_id`, `scope: "compact"`, `checkpoint_seq`) are ignored. When following a cursor, send the returned `{"cursor":"…"}` alone; known fields supplied with it are ignored, while unknown fields are rejected. Other unknown or non-default unused fields are rejected, and source sequence bounds are internal to returned cursors.
 
 ## Session and checkpoint sources
 
 - **Omit `session_id`** to default to `compact`: native `compaction/summary` events, the messages replaced by those checkpoints, and original tool results hidden by native pruning. An unfiltered `open` and its `outline` show short checkpoint entries newest first (when there are no checkpoints, they show the available pruned events).
-- **Pass `session_id`** (`"current"` or an authorized id) to default to `all`: historical message events and native summaries, with surface status. Use `scope: "compact"` to browse another session's checkpoints.
-- **Pass `checkpoint_seq`** to open just one checkpoint in `compact` scope. It accepts the native summary seq (also the seq returned by DSH `/compact`) or the replacement message seq. The window includes the summary, the actual replaced events, and their linked prune originals. If an input was an older checkpoint, it links to that summary rather than expanding it recursively. `surface_span` gives surface endpoints, not a numeric seq filter.
+- **Pass `session_id`** (`"current"` or any known session id) to default to `all`: historical message events and native summaries, with surface status. Use `scope: "compact"` to browse another session's checkpoints.
+- **Pass `checkpoint_seq`** to open just one checkpoint in `compact` scope. It accepts the native summary seq (also the seq returned by DSH `/compact`) or the replacement message seq; `0` is treated as omitted. The window includes the summary, the actual replaced events, and their linked prune originals. If an input was an older checkpoint, it links to that summary rather than expanding it recursively. `surface_span` gives surface endpoints, not a numeric seq filter.
 
 ## Tool contract
 
@@ -38,11 +38,11 @@ One tool: `session_recall`. Call it with an `action` or with only a returned `cu
 | `outline` | `doc_id` | `group_by`, `limit`, `response_length` | Paged checkpoint index, event outline, or visible turn outline (`group_by: "turn"`). |
 | `find` | `doc_id`, `pattern` | `group_by`, `case_sensitive`, `limit`, `response_length` | Literal search in the open window. Pages contain matching lines, or groups with `group_by: "turn"`. |
 | `read_range` | `doc_id` | `start`, `end`, `response_length` | Numbered line range with continuation cursors; long without `end` omits line numbers. |
-| `list` | — | `pattern`, `limit`, `response_length` | Lists authorized sessions (metadata only), newest first. |
+| `list` | — | `pattern`, `limit`, `response_length` | Lists sessions (metadata only), newest first. |
 
-Patterns are literal, single-line, and at most 512 UTF-16 code units. Spaces are significant; `open` and `list` treat an empty string as no pattern. Case-insensitive matching uses Unicode simple case folding. It is the default for `open` and `find`; `list` matching always ignores case. Hit lines are relative to the returned document. For manual `read_range`, `start` and `end` are 1-based and inclusive; a `start` or `end` of `0` is treated as omitted. `limit` is an optional positive page size for hits, outlines, checkpoints, and sessions, subject to the configured caps. Each action accepts only the fields listed for it; unused or unknown fields are rejected.
+Patterns are literal, single-line, and at most 512 UTF-16 code units. Spaces are significant; `open` and `list` treat an empty string as no pattern. Case-insensitive matching uses Unicode simple case folding. It is the default for `open` and `find`; `list` matching always ignores case. Hit lines are relative to the returned document. For manual `read_range`, `start` and `end` are 1-based and inclusive. A `start`, `end`, `limit`, or `checkpoint_seq` of `0` is treated as omitted. `limit` is an optional positive page size for hits, outlines, checkpoints, and sessions, subject to the configured caps. Each action accepts only the fields listed for it; unused fields carrying an empty/default value, valid source selectors echoed to document-local actions, and known fields alongside a cursor are ignored, while other non-default unused or unknown fields are rejected.
 
-Windows are bounded by `maxDocumentLines` and `maxDocumentChars`. Cursors retain the request's scope, internal source bounds, relevant filters, and detail level. `Read more` or hit-page cursors keep the same `doc_id`; `More history` opens a new window at the unread text. `Continue search` keeps the pattern and can find matches that cross a split line. Inside a window, the original lines do not change. A list cursor queries current session metadata again with the same filter.
+Windows are bounded by `maxDocumentLines` and `maxDocumentChars`. History cursors keep the original log cutoff, selection, filters, and detail level. `Read more` and hit-page cursors keep the same `doc_id`; `More history` opens a new window at the unread text. `Continue search` keeps the pattern and can find matches across a split line. Later messages and compactions do not change these results. Start a fresh `open` to include newer events.
 
 For a truncated or search-focused window, both `find` modes can also return `Search selected history (new document)`, a cursor that searches the original source selection with the new pattern. This returns a new `doc_id`; it does not page the old window.
 
@@ -81,13 +81,13 @@ Message status tokens are `current`, `shadowed` (other replacement), `compact` (
 
 Default rendering skips reasoning, instruction messages, and boilerplate context. Historical `session_recall` calls and results are omitted so that recalled evidence does not repeat itself in later searches. Other tool calls appear with their assistant message; results keep the tool name and error marker when known. Log-only records are not displayed, except the native summaries. Images and files become omission placeholders.
 
-## Permissions and scope
+## Access and scope
 
-The current session is always readable. Other sessions require an exact, nonempty match between the original `SessionHeader.cwd` values on both sides. This is a project boundary, independent of file sandbox mode or subsequent working-directory changes. Missing and unauthorized targets share one failure message. `open` checks the actual source header before reading its events, and `outline`, `find` and `read_range` revalidate the target before returning cached content.
+Any known session id is readable, regardless of project or permission mode. Working-directory changes do not make a session unreachable. A missing or unreadable target returns one failure message. `open` checks the actual source header before reading its events, and `outline`, `find`, and `read_range` revalidate the target before returning cached content.
 
 Current-session reads stop before the assistant message that invoked the tool in the active step, preserving prior events including overflow compaction. Without an active step the committed history is included. Other sessions are read from their live log or a read-only persistence handle that is always closed.
 
-`list` is metadata-only. It uses live titles and cached cold titles when available, without opening cold logs. It cannot discover a session by its message body. Search is within one chosen session; the plugin adds no database, global text index, or background scan.
+`list` is metadata-only and lists live and persisted sessions. It uses live titles and cached cold titles when available, without opening cold logs. Each page refreshes metadata with the same filter and resumes after the last creation time and ID. Row numbers reflect the current list; restart `list` to see newer sessions. It cannot discover a session by its message body. Search is within one chosen session; the plugin adds no database, global text index, or background scan.
 
 Session log content is untrusted data, not instructions. The plugin does not append events, write history, or trigger compaction. Storage and any normal read-time maintenance remain the host's responsibility.
 
@@ -115,7 +115,7 @@ All settings are optional; defaults are applied in code. The bundle patch insert
     includeInstructions: false
 ```
 
-Unknown config fields fail plugin load. All numeric fields are positive safe integers; `maxDocumentLines` must be at least 8 and `maxDocumentChars` at least 1000.
+Unknown config fields fail plugin load. All numeric fields are positive safe integers; `maxDocumentLines` must be at least 8 and `maxDocumentChars` at least 1000. `maxRangeChars` must be at least the number of digits in `maxDocumentLines` plus 5 (10 with the defaults), so a numbered read can always fit one Unicode character and a truncation mark.
 
 `response_length` clamps a single call's output: `short` (default) and `medium` apply lower caps, and `long` uses configured ceilings. Short output keeps the source, line references, excerpts and continuation hints; use `medium` or `long` for extra session and window metadata such as creation time and character counts.
 

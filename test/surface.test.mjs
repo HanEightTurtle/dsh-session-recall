@@ -141,7 +141,8 @@ test('replay throws on a replacement range outside the current surface', () => {
       sourceEventSeqs: [0],
     },
   ]
-  assert.throws(() => replaySessionSurface(events), /invalid surface replacement/)
+  assert.throws(() => replaySessionSurface(events), error =>
+    error.code === 'SESSION_REPLAY_INVALID' && /invalid surface replacement/.test(error.message))
 })
 
 test('render skips reasoning and instructions by default and keeps tool evidence', () => {
@@ -164,7 +165,7 @@ test('render skips reasoning and instructions by default and keeps tool evidence
     },
   ]
   const toolNames = collectToolNames(events)
-  assert.equal(toolNames.get('call-1'), 'read')
+  assert.deepEqual(toolNames.get('call-1'), [{ seq: 1, name: 'read' }])
   const options = { toolNames, includeReasoning: false, includeInstructions: false }
   const user = renderEvent(events[0], 'compact', options)
   assert.equal(user.header, '[seq=0 user source=compact-checkpoint compact]')
@@ -210,4 +211,36 @@ test('empty and unimportant events render to null', () => {
   assert.equal(renderEvent(events[2], 'compact', { toolNames, includeReasoning: false, includeInstructions: false }), null)
   const withInstructions = renderEvent(events[2], 'compact', { toolNames, includeReasoning: false, includeInstructions: true })
   assert.equal(withInstructions.header, '[seq=2 user source=time-context compact]')
+})
+
+test('a reused call id does not relabel an older result without a source chain', () => {
+  const events = [
+    toolCallEvent(0, 'reused', 'session_recall', '{}'),
+    toolResultEvent(1, 'reused', ['old recall output']),
+    toolCallEvent(2, 'reused', 'read', '{}'),
+    toolResultEvent(3, 'reused', ['new read output']),
+  ]
+  const options = {
+    events, toolNames: collectToolNames(events), includeReasoning: false, includeInstructions: false,
+  }
+  assert.equal(renderEvent(events[1], 'current', options), null)
+  const fresh = renderEvent(events[3], 'current', options)
+  assert.equal(fresh.header, '[seq=3 tool_result name=read current]')
+  assert.deepEqual(fresh.body, ['new read output'])
+})
+
+test('a later prune resolves a reused call id at the original result, not the rewrite', () => {
+  for (const [original, later] of [['read', 'session_recall'], ['session_recall', 'read']]) {
+    const events = [
+      toolCallEvent(0, 'same', original, '{}'), toolResultEvent(1, 'same', ['original']),
+      toolCallEvent(2, 'same', later, '{}'), toolResultEvent(3, 'same', ['unrelated']),
+      { seq: 4, type: 'compaction/prune', data: { shadowedRange: { start: 1, end: 1 } } },
+      toolResultEvent(5, 'same', ['shortened'], {
+        sourceEventSeqs: [1], surfaceOp: { op: 'replace', startSeq: 1, endSeq: 1 },
+      }),
+    ]
+    const result = renderEvent(events[5], 'current', { events, toolNames: collectToolNames(events) })
+    if (original === 'read') assert.equal(result?.header, '[seq=5 tool_result name=read current]')
+    else assert.equal(result, null)
+  }
 })

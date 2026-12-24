@@ -2,8 +2,8 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
-import { apply, inject, name } from '../index.js'
-import { createCtx, fakeAgent, FakeSession, sessionHeader, SIGNAL, userEvent } from './helpers.mjs'
+import { apply, inject, name } from 'dsh-session-recall'
+import { createCtx, cursorArgs, docId, fakeAgent, FakeSession, sessionHeader, SIGNAL, userEvent } from './helpers.mjs'
 
 test('plugin exports expected identity and registers session_recall', async () => {
   assert.equal(name, 'session-recall')
@@ -16,7 +16,7 @@ test('plugin exports expected identity and registers session_recall', async () =
 
   const events = [userEvent(0, 'hello plugin\ncontinuation detail')]
   const caller = new FakeSession(sessionHeader('session-plugin'), events)
-  const ctx = createCtx({ liveSessions: [caller], mode: 'danger-full-access', stepBoundary: 1 })
+  const ctx = createCtx({ liveSessions: [caller] })
   let registered = null
   ctx.tools = {
     register(definition) {
@@ -43,7 +43,7 @@ test('plugin exports expected identity and registers session_recall', async () =
   assert.ok(registered.description.includes('untrusted data'))
   assert.match(registered.description, /pass session_id for full history/)
   assert.match(schema.properties.action.description, /cursor/)
-  assert.match(schema.properties.session_id.description, /same project only/)
+  assert.match(schema.properties.session_id.description, /any listed id/)
   const rendered = registered.output.render({}, 'text value')
   assert.deepEqual(rendered, [{ type: 'text', text: 'text value' }])
 
@@ -52,40 +52,42 @@ test('plugin exports expected identity and registers session_recall', async () =
   const result = await execute({ action: 'open', session_id: 'current', response_length: 'long' })
   assert.match(result, /hello plugin/)
   assert.doesNotMatch(result, /continuation detail/)
-  const continuation = /^Read more: (.*)$/m.exec(result)?.[1]
-  assert.ok(continuation, result)
-  const args = JSON.parse(continuation)
-  assert.match(args.cursor, /^c.+$/u)
-  assert.equal(continuation, JSON.stringify({ cursor: args.cursor }))
+  const args = cursorArgs(result, 'Read more')
   assert.match(await execute(args), /^continuation detail$/m)
 
-  const doc_id = /\bdoc_id=(s\d+)/.exec(result)?.[1]
-  assert.ok(doc_id, result)
+  const doc_id = docId(result)
   await assert.rejects(execute({}), /action must be one of/)
   await assert.rejects(execute({ action: 'close', doc_id }), /action must be one of/)
-  await assert.rejects(execute({ ...args, action: 'read_range' }), /only the cursor/)
-  await assert.rejects(execute({ ...args, doc_id }), /only the cursor/)
-  for (const field of ['max_matches', 'max_results', 'event_offset', 'char_offset', 'lineno', 'seq_from', 'seq_to']) {
+  assert.match(await execute({ ...args, action: 'read_range' }), /^continuation detail$/m)
+  assert.match(await execute({ ...args, doc_id }), /^continuation detail$/m)
+  await assert.rejects(execute({ ...args, nope: 1 }), /only the cursor/)
+  for (const field of ['max_matches', 'max_results', 'event_offset', 'char_offset', 'lineno', 'seq_from', 'seq_to', 'snapshot_end', 'after']) {
     await assert.rejects(execute({ action: 'open', [field]: 1 }), new RegExp(`unknown argument "${field}"`))
   }
+  await assert.rejects(execute({ action: 'open', case_sensitive: 'yes' }), /case_sensitive must be a boolean/)
   await assert.rejects(execute({ action: 'open', scope: 'all' }), /scope must be "compact"/)
   for (const field of ['start', 'end']) {
     await assert.rejects(execute({ action: 'outline', doc_id, [field]: 1 }), /only for read_range/)
   }
   await assert.rejects(execute({ action: 'read_range', doc_id, limit: 1 }), /start and end instead of limit/)
+  for (const accepted of [
+    { action: 'outline', doc_id, session_id: 'current' },
+    { action: 'find', doc_id, pattern: 'hello', checkpoint_seq: 1 },
+  ]) {
+    assert.ok(await execute(accepted))
+  }
   for (const args of [
     { action: 'open', doc_id },
-    { action: 'open', group_by: 'turn' },
+    { action: 'open', group_by: 'default' },
     { action: 'outline', doc_id, pattern: 'x' },
-    { action: 'outline', doc_id, session_id: 'current' },
-    { action: 'find', doc_id, pattern: 'x', scope: 'compact' },
-    { action: 'find', doc_id, pattern: 'x', checkpoint_seq: 1 },
+    { action: 'find', doc_id, pattern: 'x', scope: 'all' },
     { action: 'find', doc_id, pattern: 'x', group_by: 'default' },
     { action: 'read_range', doc_id, pattern: 'x' },
-    { action: 'read_range', doc_id, group_by: 'turn' },
+    { action: 'read_range', doc_id, group_by: 'default' },
     { action: 'list', doc_id },
     { action: 'list', case_sensitive: true },
     { action: 'list', session_id: 'current' },
+    { action: 'list', scope: 'all' },
   ]) {
     await assert.rejects(execute(args), /not used by action|group_by must be "turn"|unknown argument/)
   }

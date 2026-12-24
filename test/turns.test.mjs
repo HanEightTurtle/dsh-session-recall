@@ -1,18 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { resolveConfig } from '../lib/config.js'
-import { SessionRecallRuntime } from '../lib/runtime.js'
 import {
-  appendNativeCompaction, assistantEvent, createCtx, fakeAgent, FakeSession, internalCursor, sessionHeader,
-  SIGNAL, toolResultEvent, userEvent,
+  appendNativeCompaction, assistantEvent, cursorArgs, docId, internalCursor, setup, toolResultEvent, userEvent,
 } from './helpers.mjs'
-
-function setup(events, options = {}) {
-  const session = new FakeSession(sessionHeader('caller'), events)
-  const runtime = new SessionRecallRuntime(createCtx({ liveSessions: [session] }), resolveConfig(options))
-  const agent = fakeAgent(session)
-  return { session, runtime, agent, call: args => runtime.execute(agent, args, SIGNAL) }
-}
 
 const begin = (seq, turn) => ({ seq, type: 'turn/start', data: { turn } })
 const end = (seq, turn, kind = 'completed') => ({ seq, type: 'turn/end', data: { turn, reason: { kind } } })
@@ -21,21 +11,6 @@ const tool = (id, args) => ({ type: 'tool-call', id, name: 'read', arguments: ar
 function reply(seq, turn, blocks, data = {}) {
   const event = assistantEvent(seq, blocks)
   return { ...event, data: { ...event.data, ...data, turn } }
-}
-
-function docId(result) {
-  const id = /^doc_id=(s\d+)/m.exec(result)?.[1]
-  assert.ok(id, result)
-  return id
-}
-
-function cursorArgs(result, label) {
-  const prefix = `${label}: `
-  const json = label === undefined
-    ? /\((\{"cursor":"c[^"]+"\})\)/.exec(result)?.[1]
-    : result?.split('\n').map(line => line.trimStart()).find(line => line.startsWith(prefix))?.slice(prefix.length)
-  assert.match(json ?? '', /^\{"cursor":"c[^"]+"\}$/, `missing ${label ?? 'preview'} cursor in:\n${result}`)
-  return JSON.parse(json)
 }
 
 test('turn outline uses native boundaries and settled text, with directly readable Q/A positions', async () => {
