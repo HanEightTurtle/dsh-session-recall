@@ -5,6 +5,15 @@ import {
   toolCallEvent, toolResultEvent, userEvent,
 } from './helpers.mjs'
 
+async function checkpointError(call, args) {
+  let message
+  await assert.rejects(call({ action: 'open', ...args }), error => {
+    message = error.message
+    return message.startsWith(`No native checkpoint at seq ${args.checkpoint_seq}.`)
+  })
+  return message
+}
+
 test('short results keep navigation while details are opt-in', async () => {
   const events = [userEvent(0, 'Migration error\nOriginal detail')]
   appendNativeCompaction(events, { startSeq: 0, endSeq: 0, shadowedSeqs: [0], summaryText: 'Migration reviewed' })
@@ -32,7 +41,7 @@ test('short results keep navigation while details are opt-in', async () => {
   assert.match(await call({ action: 'list', response_length: 'medium' }), /created=/)
 })
 
-test('an implicit compact miss offers a wider search retaining the pattern, case and limit', async () => {
+test('a compact miss offers a wider search retaining the pattern, case and limit', async () => {
   const query = { action: 'open', pattern: 'Active evidence', case_sensitive: true, limit: 1 }
   for (const compacted of [false, true]) {
     const events = [userEvent(0, 'Old conversation')]
@@ -49,7 +58,10 @@ test('an implicit compact miss offers a wider search retaining the pattern, case
     const next = await call(cursorArgs(widened, '1 more matching line'))
     assert.match(next, /^L\d+ seq=\d+: Active evidence second line$/m)
     for (const bounds of [{ session_id: 'current', scope: 'compact' }, { scope: 'compact' }]) {
-      assert.doesNotMatch(await call({ ...query, ...bounds }), /Search all history:/)
+      const missCompact = await call({ ...query, ...bounds })
+      const reopened = await call(cursorArgs(missCompact, 'Search all history'))
+      assert.match(reopened, /Found 2 matches in 2 lines/)
+      assert.match(reopened, /^L\d+ seq=\d+: Active evidence$/m)
     }
     assert.match(await call({ ...query, session_id: 'current' }), /^L\d+ seq=\d+: Active evidence$/m)
   }
@@ -90,7 +102,78 @@ test('checkpoint outline identifies cold session and uses native summary and exa
     })
     assert.match(summary, /L2 seq=6: first summary/)
   }
-  await assert.rejects(call({ action: 'open', session_id: 'prior', checkpoint_seq: 4 }), /No native checkpoint/)
+  const error = await checkpointError(call, { session_id: 'prior', checkpoint_seq: 4 })
+  assert.match(error, /Available checkpoints \(newest first\): seq=10 replacement_seq=11; seq=6 replacement_seq=7\./)
+  appendNativeCompaction(events, { startSeq: 4, endSeq: 4, shadowedSeqs: [4] })
+  const list = await call(cursorArgs(error, 'Checkpoint list'))
+  assert.match(list, /Checkpoints \(2, newest first\)/)
+  assert.match(list, /second summary/)
+  assert.match(list, /first summary/)
+})
+
+test('checkpoint errors cap previews by detail but page the entire snapshot at the requested limit', async () => {
+  const events = []
+  const { call } = setup(events)
+  const pairs = []
+  for (let i = 0; i < 11; i += 1) {
+    const seq = events.length
+    events.push(userEvent(seq, 'input'))
+    const { summaryEvent, replacement } = appendNativeCompaction(events, { startSeq: seq, endSeq: seq, shadowedSeqs: [seq] })
+    pairs.unshift(`seq=${summaryEvent.seq} replacement_seq=${replacement.seq}`)
+  }
+  const error = await checkpointError(call, { checkpoint_seq: 1, limit: 1 })
+  const pair = /seq=\d+ replacement_seq=\d+/g
+  assert.deepEqual(error.match(pair), pairs.slice(0, 3))
+  assert.match(error, /… \(8 more\)/)
+  for (const response_length of ['medium', 'long']) {
+    const detailed = await checkpointError(call, { checkpoint_seq: 1, response_length })
+    assert.deepEqual(detailed.match(pair), pairs.slice(0, 10))
+    assert.match(detailed, /… \(1 more\)/)
+  }
+  let page = await call(cursorArgs(error, 'Checkpoint list'))
+  for (const [i, expected] of pairs.entries()) {
+    if (i > 0) page = await call(cursorArgs(page, 'More checkpoints'))
+    assert.deepEqual(page.match(pair), [expected])
+  }
+  assert.doesNotMatch(page, /More checkpoints:/)
+})
+
+test('compact and single-checkpoint misses widen the same target snapshot', async () => {
+  const events = [userEvent(0, 'old detail'), userEvent(1, 'TARGET in history')]
+  const persisted = new Map([['prior', { header: sessionHeader('prior'), events }]])
+  const { call } = setup([], {}, { persisted })
+  const query = { action: 'open', session_id: 'prior', scope: 'compact', pattern: 'TARGET' }
+  const misses = [await call(query)]
+  const { summaryEvent, replacement } = appendNativeCompaction(events, { startSeq: 0, endSeq: 0, shadowedSeqs: [0] })
+  for (const checkpoint_seq of [summaryEvent.seq, replacement.seq]) misses.push(await call({ ...query, checkpoint_seq }))
+  events.push(userEvent(events.length, 'TARGET after cutoff'))
+  for (const miss of misses) {
+    const widened = await call(cursorArgs(miss, 'Search all history'))
+    assert.match(widened, /session:\/\/prior\/all/)
+    assert.match(widened, /TARGET in history/)
+    assert.doesNotMatch(widened, /after cutoff/)
+  }
+})
+
+test('unknown checkpoint without native checkpoints offers a full-history cursor', async () => {
+  const { call } = setup([userEvent(0, 'plain question')])
+  const error = await checkpointError(call, { checkpoint_seq: 9 })
+  assert.match(error, /No native checkpoints in session "caller"\./)
+  const full = await call(cursorArgs(error, 'Read full history'))
+  assert.match(full, /session:\/\/current\/all/)
+  assert.match(full, /plain question/)
+})
+
+test('unknown checkpoint without checkpoints preserves the search and cutoff', async () => {
+  const events = [userEvent(0, 'target wrong case'), userEvent(1, 'TARGET first\nTARGET second')]
+  const { call } = setup(events)
+  const error = await checkpointError(call, { checkpoint_seq: 9, pattern: 'TARGET', case_sensitive: true, limit: 1 })
+  events.push(userEvent(2, 'TARGET after cutoff'))
+  const hits = await call(cursorArgs(error, 'Search all history'))
+  assert.match(hits, /Found 2 matches in 2 lines/)
+  assert.match(hits, /TARGET first/)
+  assert.doesNotMatch(hits, /TARGET second/)
+  assert.match(await call(cursorArgs(hits, '1 more matching line')), /TARGET second/)
 })
 
 test('selected checkpoint previews use only the summary text in the document window', async () => {
@@ -105,6 +188,11 @@ test('selected checkpoint previews use only the summary text in the document win
   assert.doesNotMatch(opened, /summary head|SUMMARY_TAIL/)
   const body = await call({ action: 'read_range', doc_id: docId(opened), start: 2, end: 2 })
   assert.match(body, /checkpoint input/)
+
+  const first = await call({ ...args, pattern: 'checkpoint input' })
+  const tail = await call(cursorArgs(first, 'Continue search'))
+  assert.match(tail, /No matches in the selected history/)
+  assert.doesNotMatch(tail, /Search all history:/)
 
   const focused = await call({ ...args, pattern: 'SUMMARY_TAIL' })
   assert.match(focused, /^Checkpoint: seq=2 .*SUMMARY_TAIL/m)
@@ -404,7 +492,12 @@ test('find returns a directly readable hit on long lines and skips historical re
     toolCallEvent(6, 'old-recall', 'read', '{}'), // reused id must not change the old result's attribution
     toolResultEvent(7, 'old-recall', ['different tool evidence'], { sourceEventSeqs: [6] }),
   ])
-  const doc_id = docId(await call({ action: 'open', session_id: 'current' }))
+  const empty = await call({ action: 'open' })
+  assert.match(empty, /No renderable events/)
+  const miss = await call({ action: 'open', pattern: 'needle' })
+  assert.match(miss, /Search all history:/)
+  assert.doesNotMatch(miss, /Read full history:/)
+  const doc_id = docId(await call(cursorArgs(empty, 'Read full history')))
   const hit = await call({ action: 'find', doc_id, pattern: 'needle', response_length: 'medium' })
   assert.match(hit, /Found 1 match in 1 line/)
   assert.match(hit, /^L2 seq=0 char_offset=9500: .*needle source$/m)

@@ -16,11 +16,13 @@ If the excerpt is not enough, pass the `{"cursor":"…"}` shown after `Read hit`
 {"action":"read_range","doc_id":"s1","start":8,"end":10}
 ```
 
-To include messages that have not been compacted, pass `"session_id":"current"` with the same query. A miss with no explicit source or range offers that wider search without running it automatically.
+If a compact search misses, even within one checkpoint, follow `Search all history` to repeat the search across the same session. To search all of this session directly, add `"session_id":"current"` to `open`. Without a pattern, a compact `open` with no visible events offers `Read full history`.
+
+An unknown `checkpoint_seq` error lists the newest three summary/replacement seq pairs (up to ten for `medium` or `long`). Follow `Checkpoint list` to browse all checkpoints with your original `limit`. If there are none, follow `Search all history` to keep the original search, or `Read full history` when no pattern was supplied.
 
 Without a keyword, use `open` to see this session's checkpoints. To locate a different session, use `list` (metadata only), then pass its `session_id` to `open`. Use `find` or `outline` when you need to search or browse an open window again. Documents are reclaimed automatically.
 
-Omit unused fields. Some models echo every schema property with an empty/default value (`""`, `0`, `false`, or an unused `scope: "compact"` or `group_by: "turn"`); those values are ignored. Document-local actions (`outline`, `find`, `read_range`) are bound by `doc_id`, so echoed valid source selectors (`session_id`, `scope: "compact"`, `checkpoint_seq`) are ignored. When following a cursor, send the returned `{"cursor":"…"}` alone; known fields supplied with it are ignored, while unknown fields are rejected. Other unknown or non-default unused fields are rejected, and source sequence bounds are internal to returned cursors.
+Omit unused fields. If a model fills every field, use `"scope":""` for the default history selection and `"group_by":""` for ungrouped results. Explicit `"compact"` and `"turn"` still select compact history and turn grouping on actions that support them. Document-local actions (`outline`, `find`, `read_range`) are bound by `doc_id`, so echoed valid source selectors are ignored. When following a cursor, send the returned `{"cursor":"…"}` alone; known fields supplied with it are ignored, while unknown fields are rejected. Source sequence bounds are internal to returned cursors.
 
 ## Session and checkpoint sources
 
@@ -121,7 +123,7 @@ Unknown config fields fail plugin load. All numeric fields are positive safe int
 
 ## Install and development
 
-This repository is distributed directly from GitHub; it is not published to npm and has no release tags. In **Plugins → Add plugin**, point at this repository's local directory (or a checkout of it), then select **Enable now**. Closing the installer without enabling leaves the bundle installed but off. In a Standard session, try asking: “Use `session_recall` to find previous sessions in this project.”
+`dsh-session-recall` version `0.1.1` is distributed directly from GitHub, not npm. In **Plugins → Add plugin**, point at this repository's local directory (or a checkout of it), then select **Enable now**. Closing the installer without enabling leaves the bundle installed but off. In a Standard session, try asking: “Use `session_recall` to find previous sessions in this project.”
 
 For local development, you can also add the bundle to a profile through a `link:` dependency:
 

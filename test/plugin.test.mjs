@@ -36,8 +36,8 @@ test('plugin exports expected identity and registers session_recall', async () =
     'pattern', 'response_length', 'scope', 'session_id', 'start',
   ])
   assert.deepEqual(schema.properties.action.enum, ['open', 'outline', 'find', 'read_range', 'list'])
-  assert.deepEqual(schema.properties.group_by.enum, ['turn'])
-  assert.deepEqual(schema.properties.scope.enum, ['compact'])
+  assert.deepEqual(schema.properties.group_by.enum, ['', 'turn'])
+  assert.deepEqual(schema.properties.scope.enum, ['', 'compact'])
   assert.equal(schema.properties.cursor.type, 'string')
   assert.equal(schema.properties.limit.type, 'integer')
   assert.ok(registered.description.includes('untrusted data'))

@@ -124,8 +124,20 @@ test('empty/default fields, document-local source selectors and cursor companion
   assert.match(opened, /Checkpoints \(1, newest first\)/)
   assert.doesNotMatch(opened, /No native checkpoint/)
 
+  const emptySelectors = { ...defaults, scope: '', group_by: '' }
+  const full = await call({ ...emptySelectors, action: 'open', session_id: 'current', pattern: 'question' })
+  assert.match(full, /Found 2 matches in 2 lines/)
+  assert.match(full, /after compact question/)
+  for (const args of [
+    { action: 'outline', doc_id: docIdOf(opened) },
+    { action: 'find', doc_id: docIdOf(full), pattern: 'question' },
+  ]) {
+    assert.equal(await call({ ...emptySelectors, ...args }), await call(args))
+  }
+
   const filtered = await call({ ...defaults, action: 'open', session_id: 'current', pattern: 'question' })
   assert.match(filtered, /question one/)
+  assert.doesNotMatch(filtered, /after compact question/)
   const id = docIdOf(filtered)
   assert.match(await call({ ...defaults, action: 'find', doc_id: id, pattern: 'question' }), /question one/)
   assert.match(await call({ ...defaults, action: 'outline', doc_id: id, group_by: 'turn' }), /Turn outline|No native turns/)
@@ -438,11 +450,14 @@ test('seq filters, empty compact history and seq window continuation', async () 
   const caller2 = new FakeSession(sessionHeader('session-plain'), noCompactEvents)
   const ctx2 = createCtx({ liveSessions: [caller2] })
   const runtime2 = new SessionRecallRuntime(ctx2, resolveConfig())
-  const none = await runtime2.execute(fakeAgent(caller2), { action: 'open' }, SIGNAL)
+  const agent2 = fakeAgent(caller2)
+  const none = await runtime2.execute(agent2, { action: 'open' }, SIGNAL)
   assert.match(none, /No native checkpoints or pruned events/)
-  assert.match(none, /Call open with .*"session_id":"current"/)
   assert.doesNotMatch(none, /"scope":"all"/)
-  assert.doesNotMatch(none, /session:\/\//)
+  const fullHistory = await runtime2.execute(agent2, cursorArgs(none, 'Read full history'), SIGNAL)
+  assert.match(fullHistory, /session:\/\/current\/all/)
+  assert.match(fullHistory, /plain/)
+  assert.match(fullHistory, /reply/)
 
   const manyEvents = Array.from({ length: 6 }, (_, seq) => userEvent(seq, `event ${seq}`))
   const caller3 = new FakeSession(sessionHeader('session-window'), manyEvents)
