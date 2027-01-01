@@ -116,8 +116,9 @@ test('empty/default fields, document-local source selectors and cursor companion
   const { runtime, agent } = setup({ maxRangeLines: 1 })
   const call = args => runtime.execute(agent, args, SIGNAL)
   const defaults = {
-    cursor: '', doc_id: '', session_id: '', scope: 'compact', checkpoint_seq: 0, pattern: '',
-    case_sensitive: false, group_by: 'turn', limit: 0, start: 0, end: 0, response_length: 'short',
+    cursor: '', doc_id: '', session_id: '', parent_session_id: '', scope: 'compact', checkpoint_seq: 0,
+    pattern: '', case_sensitive: false, group_by: 'turn', limit: 0, start: 0, end: 0,
+    response_length: 'short',
   }
 
   const opened = await call({ ...defaults, action: 'open' })
@@ -570,6 +571,110 @@ test('list finds titles from live sessions and the cached cold title cache', asy
   assert.match(cold, /session-persisted-same.*title="Prior review"/)
   const coldOpen = await runtime.execute(agent, { action: 'open', session_id: 'session-persisted-same' }, SIGNAL)
   assert.match(coldOpen, /title="Prior review"/)
+})
+
+test('list filters direct children by parent_session_id and matches parentSession with pattern', async () => {
+  const parent = new FakeSession(sessionHeader('session-parent', '/workspace/alpha', { createdAt: 5_000 }))
+  const rows = [
+    {
+      header: sessionHeader('child-one', '/workspace/alpha', { createdAt: 4_000, origin: 'subagent', parentSession: parent.id }),
+      events: [],
+    },
+    {
+      header: sessionHeader('child-two', '/workspace/alpha', { createdAt: 3_000, origin: 'subagent', parentSession: parent.id }),
+      events: [],
+    },
+    {
+      header: sessionHeader('grandchild', '/workspace/alpha', { createdAt: 2_000, origin: 'subagent', parentSession: 'child-one' }),
+      events: [],
+    },
+    {
+      header: sessionHeader('adopted', '/workspace/alpha', { createdAt: 1_000, origin: 'subagent', parentSession: 'archived-parent' }),
+      events: [],
+    },
+  ]
+  const persisted = new Map(rows.map(row => [row.header.id, row]))
+  const runtime = new SessionRecallRuntime(createCtx({ liveSessions: [parent], persisted }), resolveConfig())
+  const agent = fakeAgent(parent)
+  const call = args => runtime.execute(agent, args, SIGNAL)
+
+  const page = await call({ action: 'list', parent_session_id: 'current', limit: 1, response_length: 'medium' })
+  assert.match(page, /^Sessions \(children of session-parent; 2 matching\):$/m)
+  assert.match(page, /^1\. child-one \| persisted \| origin=subagent \| parent=session-parent \| created=/m)
+  assert.doesNotMatch(page, /grandchild|adopted|child-two/)
+  const next = await call(cursorArgs(page, 'More sessions'))
+  assert.match(next, /^2\. child-two \| persisted \| origin=subagent \| parent=session-parent \| created=/m)
+  assert.doesNotMatch(next, /grandchild|adopted|More sessions:/)
+
+  const grandchildren = await call({ action: 'list', parent_session_id: 'child-one' })
+  assert.match(grandchildren, /^Sessions \(children of child-one; 1 matching\):$/m)
+  assert.match(grandchildren, /^1\. grandchild \| origin=subagent \| parent=child-one$/m)
+
+  const byParent = await call({ action: 'list', pattern: 'archived-parent' })
+  assert.match(byParent, /^1\. adopted \| origin=subagent \| parent=archived-parent$/m)
+  assert.doesNotMatch(byParent, /child-one|child-two|grandchild/)
+  assert.match(await call({ action: 'list', parent_session_id: 'no-such-parent' }), /No sessions matched/)
+})
+
+test('list keeps both parent and title filters across pages and skips unrelated titles', async () => {
+  const rows = [
+    ['a', 'side', 'caller'],
+    ['b', 'subagent', 'other'],
+    ['c', 'rewind', 'caller'],
+    ['d', undefined, 'caller'],
+    ['e', 'subagent', 'caller'],
+  ]
+  const persisted = new Map(rows.map(([id, origin, parentSession]) =>
+    [id, { header: sessionHeader(id, undefined, { origin, parentSession }), events: [] }]))
+  const live = new FakeSession(sessionHeader('e', undefined, { origin: 'subagent', parentSession: 'other' }))
+  const { ctx, call } = setupSession([], {}, { persisted, liveSessions: [live] })
+  const reads = new Set()
+  const title = id => { reads.add(id); return id === 'c' ? 'Unrelated' : 'Review' }
+  ctx.sessionTitle.get = session => ({ title: title(session.id) })
+  ctx.sessionProjections.getProjectionsFromCache = header => ({ values: { title: title(header.id) } })
+
+  const list = { action: 'list', parent_session_id: 'current' }
+  const first = await call({ ...list, pattern: 'review', limit: 1 })
+  assert.match(first, /2 matching/)
+  assert.match(first, /^1\. a \| title="Review" \| origin=side \| parent=caller$/m)
+  const second = await call(cursorArgs(first, 'More sessions'))
+  assert.match(second, /^2\. d \| title="Review" \| parent=caller$/m)
+  assert.doesNotMatch(second, /More sessions:/)
+  assert.deepEqual(reads, new Set(['a', 'c', 'd']))
+  assert.match(await call(list), /^2\. c \| title="Unrelated" \| origin=rewind \| parent=caller$/m)
+})
+
+test('list validates parent ids before looking up metadata and counts UTF-16 units', async () => {
+  const { call, ctx } = setupSession([])
+  const longest = '😀'.repeat(256)
+  assert.match(await call({ action: 'list', parent_session_id: longest }), /No sessions matched/)
+  let lookups = 0
+  ctx.sessionPersistence.list = async () => { lookups++; return [] }
+  for (const parent_session_id of [7, null, '   ', 'p\r', 'p\n2. fake', 'p\u0085', 'p\u2028', 'p\u2029', `${longest}a`]) {
+    await assert.rejects(call({ action: 'list', parent_session_id }), /parent_session_id must be/)
+  }
+  assert.equal(lookups, 0)
+})
+
+test('list and detailed open never render extra rows, fields or oversized parent ids', async () => {
+  const spoof = 'p | origin=subagent'
+  const parents = ['p\n2. fake', 'p\u2028fake', 'x'.repeat(20_000), spoof]
+  const persisted = new Map(parents.map((parentSession, index) => {
+    const id = `child-${index}`
+    return [id, { header: sessionHeader(id, undefined, { parentSession }), events: [userEvent(0, 'hello')] }]
+  }))
+  const { call } = setupSession([], {}, { persisted })
+  const page = await call({ action: 'list', pattern: 'child-' })
+  assert.equal(page.match(/^\d+\. child-\d \| parent=<invalid>$/gm)?.length, parents.length)
+  assert.doesNotMatch(page, /fake|x{513}|origin=subagent/)
+  const exact = await call({ action: 'list', parent_session_id: spoof })
+  assert.match(exact, /1 matching/)
+  assert.doesNotMatch(exact, /origin=subagent/)
+  for (const session_id of persisted.keys()) {
+    const opened = await call({ action: 'open', session_id, response_length: 'medium' })
+    assert.match(opened, /^Session: .* \| parent=<invalid>$/m)
+    assert.doesNotMatch(opened, /fake|x{513}|origin=subagent/)
+  }
 })
 
 test('list warns when the persisted session list is unavailable', async () => {

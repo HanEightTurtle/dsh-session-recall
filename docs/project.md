@@ -8,7 +8,7 @@ The plugin never writes session history, triggers compaction, injects context au
 
 ## Current state and host baseline
 
-- Package version `0.1.1` (`package.json`); runtime code exports no version.
+- Package version `0.1.2` (`package.json`); runtime code exports no version.
 - Host baseline DSH `>=0.3.0-rc.3 <0.4.0-0` (`engines.dsh`), Node.js `>=22.0.0`. The package has no runtime dependencies and imports no host package; it uses only injected `ctx` services.
 - Host-only bundle: `dsh.bundle.patch` inserts one `session-recall` row with empty config; there is no `dsh.client` half. `locale/en.json` and `locale/zh.json` supply Plugin Manager metadata, and the package README is the detail fallback.
 - Default branch is `main`. The repository is distributed directly from GitHub; the package is marked private and is not published to npm.
@@ -16,7 +16,7 @@ The plugin never writes session history, triggers compaction, injects context au
 
 ## Scope and constraints
 
-- The current session is always readable, and any known session id is readable regardless of project or permission mode. Missing and unreadable targets share one failure message. Cached reads revalidate the target. `list` lists live and persisted sessions without a project filter.
+- The current session is always readable, and any known session id is readable regardless of project or permission mode. Missing and unreadable targets share one failure message. Cached reads revalidate the target. `list` covers live and persisted sessions across projects and can [filter direct child sessions](../README.md#access-and-scope) regardless of origin.
 - `compact` (the default without `session_id`, or with `scope: "compact"`) selects native summaries, their replaced inputs and prune originals. `all` is the default with an explicit `session_id`; `checkpoint_seq` opens one checkpoint without recursively expanding older checkpoints. `list` is metadata-only and cannot search message bodies.
 - The [tool contract](../README.md#tool-contract) supports callers that populate every schema field. Empty `scope` and `group_by` mean omission; their only nonempty values are `compact` and `turn`, respectively. Source sequence bounds are internal to issued cursors.
 - `doc_id` values and cursors are in-memory, bounded and expiring, and belong to the calling Agent and session. History links preserve the original log prefix; list links refresh metadata. See [windowing](architecture.md#rendering-and-windowing) and [reading and access](architecture.md#reading-and-access).
